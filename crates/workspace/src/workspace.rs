@@ -51,7 +51,9 @@ use client::{
 use collections::{HashMap, HashSet, TypeIdHashMap, hash_map};
 use dock::{Dock, DockPosition, PanelButtons, PanelHandle, RESIZE_HANDLE_SIZE};
 pub use edit_history::EditLocation;
-use edit_history::{EditHistory, EditHistoryDirection, MAX_EDIT_HISTORY_ENTRIES};
+use edit_history::{
+    EditHistory, EditHistoryDirection, EditHistoryRequest, MAX_EDIT_HISTORY_ENTRIES,
+};
 use fs::Fs;
 use futures::{
     Future, FutureExt, StreamExt,
@@ -420,6 +422,8 @@ actions!(
         GoToNextEditLocation,
         /// Navigates to the most recent text edit in the workspace.
         GoToLastEditLocation,
+        /// Opens the workspace edit history picker.
+        ShowEditHistory,
         /// Closes the active dock.
         CloseActiveDock,
         /// Closes all docks.
@@ -1672,8 +1676,8 @@ pub struct Workspace {
     right_dock: Entity<Dock>,
     panes: Vec<Entity<Pane>>,
     panes_by_item: HashMap<EntityId, WeakEntity<Pane>>,
-    edit_history: EditHistory<EditLocation>,
-    pending_edit_navigation: VecDeque<EditHistoryDirection>,
+    edit_history: EditHistory<Arc<EditLocation>>,
+    pending_edit_navigation: VecDeque<EditHistoryRequest>,
     edit_history_navigation: Option<Task<()>>,
     active_pane: Entity<Pane>,
     last_active_center_pane: Option<WeakEntity<Pane>>,

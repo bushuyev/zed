@@ -661,12 +661,7 @@ impl Item for Editor {
             let Some(buffer) = self.buffer.read(cx).as_singleton() else {
                 return false;
             };
-            let buffer = buffer.read(cx);
-            let point = if buffer.can_resolve(&location.anchor) {
-                location.anchor.to_point(buffer)
-            } else {
-                buffer.clip_point(location.point, Bias::Left)
-            };
+            let point = location.point(Some(buffer.read(cx)));
             self.change_selections(
                 SelectionEffects::scroll(Autoscroll::fit())
                     .nav_history(false)

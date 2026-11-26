@@ -11,4 +11,4 @@ Change Signature pairs the Zed fork with clangd built from the LLVM fork for C++
 
 Hierarchy results use the language server’s standard LSP support. See the Hierarchy Results section of [Finding and Navigating](docs/src/finding-navigating.md) for commands and keyboard navigation.
 
-Edit history reopens closed source files and tracks edits made through multibuffers. See the Edit History section of [Finding and Navigating](docs/src/finding-navigating.md#edit-history) for shortcuts and commands.
+Edit history reopens closed source files and tracks edits made through multibuffers. Use **Show Edit History** to filter and preview recent edits in a picker. See the Edit History section of [Finding and Navigating](docs/src/finding-navigating.md#edit-history) for shortcuts and commands.

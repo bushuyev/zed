@@ -3,7 +3,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use gpui::{AnyElement, App, Entity, IntoElement, Window};
-use language::{Anchor, Buffer, HighlightedText};
+use language::{Anchor, Bias, Buffer, HighlightedText, Point, TextBufferSnapshot};
 use project::Symbol;
 
 /// The editor-agnostic interface a [`Picker`](crate::Picker) uses to drive its
@@ -62,7 +62,10 @@ pub enum PreviewSource {
     ///
     /// Used by pickers (like the file finder) that only know the path of the
     /// match.
-    Path(PathBuf),
+    Path {
+        abs_path: PathBuf,
+        point: Option<Point>,
+    },
     /// The buffer is provided directly.
     ///
     /// Used by pickers (like the text picker) that already hold the matched
@@ -90,6 +93,19 @@ pub struct MatchLocation {
     pub range: Range<usize>,
 }
 
+impl MatchLocation {
+    pub fn at_point(buffer: &TextBufferSnapshot, point: Point) -> Self {
+        let point = buffer.clip_point(point, Bias::Left);
+        let start = Point::new(point.row, 0);
+        let end = buffer.clip_point(Point::new(point.row + 1, 0), Bias::Left);
+        let offset = buffer.point_to_offset(point);
+        Self {
+            anchor_range: buffer.anchor_before(start)..buffer.anchor_before(end),
+            range: offset..offset,
+        }
+    }
+}
+
 /// An update for the [`Preview`] window of a [`Picker`](crate::Picker).
 pub struct Update {
     /// Where to source the buffer to preview.
@@ -102,7 +118,20 @@ impl Update {
     /// Preview the buffer at `abs_path` without highlighting anything.
     pub fn from_path(abs_path: PathBuf) -> Self {
         Self {
-            source: PreviewSource::Path(abs_path),
+            source: PreviewSource::Path {
+                abs_path,
+                point: None,
+            },
+            match_location: None,
+        }
+    }
+
+    pub fn from_path_at_point(abs_path: PathBuf, point: Point) -> Self {
+        Self {
+            source: PreviewSource::Path {
+                abs_path,
+                point: Some(point),
+            },
             match_location: None,
         }
     }

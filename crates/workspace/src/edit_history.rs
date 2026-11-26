@@ -1,22 +1,28 @@
-use std::{collections::VecDeque, path::PathBuf};
+use std::{
+    collections::VecDeque,
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 
 use gpui::{App, AsyncWindowContext, Context, Entity, EntityId, WeakEntity, Window};
-use language::{Anchor, Buffer, DiskState, Point, ToPoint as _};
-use project::{ProjectEntryId, ProjectItem as _, ProjectPath};
+use itertools::Either;
+use language::{Anchor, Bias, Buffer, DiskState, Point, ToPoint as _};
+use project::{Project, ProjectEntryId, ProjectItem as _, ProjectPath};
 
-use crate::{ItemHandle, Pane, Workspace, item::ItemBufferKind};
+use crate::{
+    ItemHandle, Pane, Toast, Workspace, item::ItemBufferKind, notifications::NotificationId,
+};
 
 pub(crate) const MAX_EDIT_HISTORY_ENTRIES: usize = 1024;
 
-#[derive(Clone)]
 pub struct EditLocation {
-    pub(crate) path: ProjectPath,
-    pub(crate) entry_id: Option<ProjectEntryId>,
-    pub(crate) absolute_path: Option<PathBuf>,
-    pub(crate) buffer: WeakEntity<Buffer>,
-    pub(crate) editor_id: EntityId,
-    pub anchor: Anchor,
-    pub point: Point,
+    path: ProjectPath,
+    entry_id: Option<ProjectEntryId>,
+    absolute_path: Option<PathBuf>,
+    buffer: WeakEntity<Buffer>,
+    editor_id: EntityId,
+    anchor: Anchor,
+    point: Point,
 }
 
 impl EditLocation {
@@ -42,7 +48,33 @@ impl EditLocation {
         })
     }
 
-    pub(crate) fn same_line(&self, previous: &Self, cx: &App) -> bool {
+    pub fn project_path(&self, project: &Project, cx: &App) -> Option<ProjectPath> {
+        if let Some(path) = self.entry_id.and_then(|id| project.path_for_entry(id, cx)) {
+            return Some(path);
+        }
+        if let Some(buffer) = self.buffer.upgrade() {
+            let buffer = buffer.read(cx);
+            if Self::is_missing(buffer, true) {
+                return None;
+            }
+            return buffer.project_path(cx);
+        }
+        Some(self.path.clone())
+    }
+
+    pub fn absolute_path(&self) -> Option<&Path> {
+        self.absolute_path.as_deref()
+    }
+
+    pub fn point(&self, buffer: Option<&Buffer>) -> Point {
+        match buffer {
+            Some(buffer) if buffer.can_resolve(&self.anchor) => self.anchor.to_point(buffer),
+            Some(buffer) => buffer.clip_point(self.point, Bias::Left),
+            None => self.point,
+        }
+    }
+
+    fn same_line(&self, previous: &Self, cx: &App) -> bool {
         if self.buffer == previous.buffer
             && let Some(buffer) = self.buffer.upgrade()
             && buffer.read(cx).can_resolve(&previous.anchor)
@@ -56,7 +88,7 @@ impl EditLocation {
         same_document && self.point.row == previous.point.row
     }
 
-    pub(crate) fn is_missing(buffer: &Buffer, allow_new: bool) -> bool {
+    fn is_missing(buffer: &Buffer, allow_new: bool) -> bool {
         buffer.file().is_none_or(|file| match file.disk_state() {
             DiskState::Deleted => true,
             DiskState::New => !allow_new,
@@ -70,6 +102,11 @@ pub(crate) enum EditHistoryDirection {
     Previous,
     Next,
     Last,
+}
+
+pub(crate) enum EditHistoryRequest {
+    Move(EditHistoryDirection),
+    Select(Arc<EditLocation>),
 }
 
 pub(crate) struct EditHistory<T> {
@@ -134,6 +171,10 @@ impl<T> EditHistory<T> {
 }
 
 impl Workspace {
+    pub fn edit_locations(&self) -> impl Iterator<Item = Arc<EditLocation>> + '_ {
+        self.edit_history.entries.iter().rev().cloned()
+    }
+
     pub fn record_edit_locations(
         &mut self,
         mut locations: Vec<EditLocation>,
@@ -147,10 +188,22 @@ impl Workspace {
         self.edit_history_navigation.take();
         locations.sort_by(|left, right| left.path.cmp(&right.path));
         for location in locations {
-            self.edit_history.record(location, |current, previous| {
-                group && current.same_line(previous, cx)
-            });
+            self.edit_history
+                .record(Arc::new(location), |current, previous| {
+                    group && current.same_line(previous, cx)
+                });
         }
+    }
+
+    pub fn select_edit_location(
+        &mut self,
+        location: Arc<EditLocation>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.pending_edit_navigation.clear();
+        self.edit_history_navigation.take();
+        self.queue_edit_navigation(EditHistoryRequest::Select(location), window, cx);
     }
 
     pub(crate) fn navigate_edit_history(
@@ -159,22 +212,46 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.queue_edit_navigation(EditHistoryRequest::Move(direction), window, cx);
+    }
+
+    fn queue_edit_navigation(
+        &mut self,
+        request: EditHistoryRequest,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.pending_edit_navigation.len() == MAX_EDIT_HISTORY_ENTRIES {
             return;
         }
-        self.pending_edit_navigation.push_back(direction);
+        self.pending_edit_navigation.push_back(request);
         if self.edit_history_navigation.is_some() {
             return;
         }
         self.edit_history_navigation = Some(cx.spawn_in(window, async move |workspace, cx| {
             // Advance only after a successful jump so queued commands also count across missing files.
             loop {
-                let Ok(Some(indices)) = workspace.update(cx, |workspace, _| {
-                    let direction = workspace.pending_edit_navigation.pop_front()?;
-                    Some(workspace.edit_history.candidates(direction))
-                }) else {
+                let Ok(Some((indices, explicitly_selected))) =
+                    workspace.update(cx, |workspace, _| {
+                        let request = workspace.pending_edit_navigation.pop_front()?;
+                        let history = &workspace.edit_history;
+                        Some(match request {
+                            EditHistoryRequest::Move(direction) => {
+                                (Either::Left(history.candidates(direction)), false)
+                            }
+                            EditHistoryRequest::Select(location) => {
+                                let index = history
+                                    .entries
+                                    .iter()
+                                    .position(|entry| Arc::ptr_eq(entry, &location));
+                                (Either::Right(index.into_iter()), true)
+                            }
+                        })
+                    })
+                else {
                     break;
                 };
+                let mut destination = None;
                 for index in indices {
                     let Ok(Some(location)) = workspace.read_with(cx, |workspace, _| {
                         workspace.edit_history.entry(index).cloned()
@@ -185,14 +262,28 @@ impl Workspace {
                         .await
                         .is_some()
                     {
-                        if workspace
-                            .update(cx, |workspace, _| workspace.edit_history.select(index))
-                            .is_err()
-                        {
-                            return;
-                        }
+                        destination = Some(index);
                         break;
                     }
+                }
+                if workspace
+                    .update(cx, |workspace, cx| {
+                        if let Some(index) = destination {
+                            workspace.edit_history.select(index);
+                        } else if explicitly_selected {
+                            struct MissingEditLocation;
+                            workspace.show_toast(
+                                Toast::new(
+                                    NotificationId::unique::<MissingEditLocation>(),
+                                    "This edit location is no longer available",
+                                ),
+                                cx,
+                            );
+                        }
+                    })
+                    .is_err()
+                {
+                    return;
                 }
             }
             workspace
@@ -205,27 +296,13 @@ impl Workspace {
 
     async fn navigate_to_edit(
         workspace: &WeakEntity<Self>,
-        location: EditLocation,
+        location: Arc<EditLocation>,
         cx: &mut AsyncWindowContext,
     ) -> Option<()> {
         let (project, path) = workspace
             .read_with(cx, |workspace, cx| {
                 let project = workspace.project.read(cx);
-                let live_buffer = location.buffer.upgrade();
-                let live_document = live_buffer.as_ref().map(|buffer| buffer.read(cx));
-                let path = location
-                    .entry_id
-                    .and_then(|entry_id| project.path_for_entry(entry_id, cx))
-                    .or_else(|| {
-                        if live_document
-                            .is_some_and(|buffer| EditLocation::is_missing(buffer, true))
-                        {
-                            return None;
-                        }
-                        live_document
-                            .and_then(|buffer| buffer.project_path(cx))
-                            .or_else(|| Some(location.path.clone()))
-                    })?;
+                let path = location.project_path(project, cx)?;
                 let path = project.worktree_for_id(path.worktree_id, cx).map(|_| path);
                 Some((workspace.project.clone(), path))
             })
@@ -280,7 +357,7 @@ impl Workspace {
                             entry_id, path, true, false, true, None, window, cx, build_item,
                         )
                     });
-                    item.navigate(std::sync::Arc::new(location), window, cx);
+                    item.navigate(location, window, cx);
                 }
                 Some(())
             })
@@ -290,7 +367,7 @@ impl Workspace {
     fn activate_open_edit(
         &mut self,
         path: &ProjectPath,
-        location: &EditLocation,
+        location: &Arc<EditLocation>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
@@ -298,7 +375,7 @@ impl Workspace {
             return false;
         };
         self.activate_item(item.as_ref(), true, true, window, cx);
-        item.navigate(std::sync::Arc::new(location.clone()), window, cx);
+        item.navigate(location.clone(), window, cx);
         true
     }
 

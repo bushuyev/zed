@@ -136,13 +136,13 @@ impl EditorPreview {
             source,
             match_location: highlight,
         } = update;
-        if !matches!(&source, PreviewSource::Path(_)) {
+        if !matches!(&source, PreviewSource::Path { .. }) {
             self._worktree = None;
         }
 
         match source {
-            PreviewSource::Path(abs_path) => {
-                self.update_from_path(abs_path, highlight, window, cx);
+            PreviewSource::Path { abs_path, point } => {
+                self.update_from_path(abs_path, point, highlight, window, cx);
             }
             PreviewSource::Buffer(buffer) => {
                 self.update_from_buffer(buffer, highlight, window, cx);
@@ -161,6 +161,7 @@ impl EditorPreview {
     fn update_from_path(
         &mut self,
         abs_path: std::path::PathBuf,
+        point: Option<language::Point>,
         highlight: Option<MatchLocation>,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -193,7 +194,12 @@ impl EditorPreview {
             preview
                 .update_in(cx, |preview, window, cx| {
                     match result {
-                        Ok(buffer) => preview.update_from_buffer(buffer, highlight, window, cx),
+                        Ok(buffer) => {
+                            let highlight = highlight.or_else(|| {
+                                point.map(|point| MatchLocation::at_point(buffer.read(cx), point))
+                            });
+                            preview.update_from_buffer(buffer, highlight, window, cx);
+                        }
                         Err(error) => {
                             let mut message = HighlightedTextBuilder::default();
                             message.push_plain(error.root_cause().to_string());

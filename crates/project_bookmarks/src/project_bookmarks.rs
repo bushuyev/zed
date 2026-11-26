@@ -13,6 +13,8 @@ use project::bookmark_store::{BookmarkStore, ProjectBookmark};
 use ui::{HighlightedLabel, ListItem, ListItemSpacing, prelude::*};
 use workspace::Workspace;
 
+mod edit_history;
+
 actions!(
     project_bookmarks,
     [
@@ -25,6 +27,7 @@ actions!(
 pub fn init(cx: &mut App) {
     cx.observe_new(
         |workspace: &mut Workspace, _window, _: &mut Context<Workspace>| {
+            workspace.register_action(edit_history::show);
             workspace.register_action(|workspace, _: &ToggleProjectBookmarks, window, cx| {
                 let project = workspace.project().clone();
                 let workspace_handle = cx.entity().downgrade();
@@ -609,7 +612,7 @@ mod tests {
         assert_active_pane_items_len(&workspace, 3, cx);
     }
 
-    fn init_test(cx: &mut TestAppContext) -> std::sync::Arc<AppState> {
+    pub(super) fn init_test(cx: &mut TestAppContext) -> std::sync::Arc<AppState> {
         zlog::init_test();
         cx.update(|cx| {
             let state = AppState::test(cx);

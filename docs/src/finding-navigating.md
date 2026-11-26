@@ -39,6 +39,8 @@ Jump to where a symbol is defined with {#kb editor::GoToDefinition} (or `Cmd+Cli
 
 ## Edit History
 
+Use {#action workspace::ShowEditHistory} from the command palette to browse edits from newest to oldest. Filter by file path, toggle the code preview with the Preview button, and confirm a result to jump to the edit. Previous and Next then continue from that location.
+
 Use {#action workspace::GoToPreviousEditLocation} ({#kb workspace::GoToPreviousEditLocation}) and {#action workspace::GoToNextEditLocation} ({#kb workspace::GoToNextEditLocation}) to revisit edits across files and panes. Zed reopens closed files when needed and opens the source file for edits made in a multibuffer. Use {#action workspace::GoToLastEditLocation} from the command palette to jump straight to the latest edit, or assign it a shortcut in your [keymap](./key-bindings.md).
 
 The default Zed keymap uses `Ctrl+Shift+Backspace` and `Ctrl+Alt+Shift+Backspace` on Linux and Windows, and the same shortcuts with `Cmd` on macOS. For changes within the current editor, you can bind `editor::GoToPreviousChange` and `editor::GoToNextChange`. In Vim mode, `g ;` and `g ,` continue to use the editor's change list.
