@@ -83,6 +83,8 @@ use workspace::{
     security_modal::SecurityModal,
 };
 
+mod edit_history;
+
 fn display_ranges(editor: &Editor, cx: &mut Context<'_, Editor>) -> Vec<Range<DisplayPoint>> {
     editor
         .selections

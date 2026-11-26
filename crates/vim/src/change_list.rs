@@ -94,7 +94,51 @@ impl Vim {
 mod test {
     use indoc::indoc;
 
-    use crate::{state::Mode, test::NeovimBackedTestContext};
+    use crate::{
+        state::Mode,
+        test::{NeovimBackedTestContext, VimTestContext},
+    };
+
+    #[gpui::test]
+    async fn test_workspace_edit_history_shortcuts_in_vim_and_normal_editing(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let mut cx = VimTestContext::new(cx, true).await;
+        cx.update(|_, cx| {
+            let keys = settings::KeymapFile::load_asset_allow_partial_failure(
+                "keymaps/default-linux.json",
+                cx,
+            )
+            .expect("default Linux keymap");
+            cx.bind_keys(keys);
+        });
+
+        cx.simulate_keystrokes("i a b escape o c d escape g g");
+        cx.simulate_keystrokes("ctrl-shift-backspace");
+        let caret_row = |cx: &mut VimTestContext| {
+            cx.update_editor(|editor, _, cx| {
+                editor
+                    .selections
+                    .newest::<language::Point>(&editor.display_snapshot(cx))
+                    .head()
+                    .row
+            })
+        };
+        assert_eq!(caret_row(&mut cx), 1);
+        cx.simulate_keystrokes("ctrl-shift-backspace");
+        assert_eq!(caret_row(&mut cx), 0);
+        cx.simulate_keystrokes("ctrl-shift-alt-backspace");
+        assert_eq!(caret_row(&mut cx), 1);
+        assert_eq!(cx.mode(), Mode::Normal);
+
+        cx.disable_vim();
+        cx.run_until_parked();
+        cx.simulate_keystrokes("ctrl-shift-backspace");
+        assert_eq!(caret_row(&mut cx), 0);
+        cx.simulate_keystrokes("ctrl-shift-alt-backspace");
+        assert_eq!(caret_row(&mut cx), 1);
+        cx.editor(|editor, _, cx| assert_eq!(editor.text(cx), "ab\ncd"));
+    }
 
     #[gpui::test]
     async fn test_change_list_insert(cx: &mut gpui::TestAppContext) {
