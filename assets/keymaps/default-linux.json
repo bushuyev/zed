@@ -142,8 +142,6 @@
       "ctrl-h": "buffer_search::DeployReplace",
       "ctrl->": "agent::AddSelectionToThread",
       "ctrl-alt-e": "editor::SelectEnclosingSymbol",
-      "ctrl-shift-backspace": "editor::GoToPreviousChange",
-      "ctrl-shift-alt-backspace": "editor::GoToNextChange",
       "alt-enter": "editor::OpenSelectionsInMultibuffer",
       "ctrl-alt-f": "text_finder::Toggle",
     },
@@ -635,6 +633,8 @@
   {
     "context": "Workspace",
     "bindings": {
+      "ctrl-shift-backspace": "workspace::GoToPreviousEditLocation",
+      "ctrl-shift-alt-backspace": "workspace::GoToNextEditLocation",
       "alt-/": "which_key::ShowPendingBindings",
       // Move focus between the major regions of the window (editor, open
       // panels, status bar). Accessibility navigation; mirrors VS Code's

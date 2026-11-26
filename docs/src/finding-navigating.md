@@ -37,6 +37,16 @@ Results appear in a [multibuffer](./multibuffers.md), letting you edit matches i
 
 Jump to where a symbol is defined with {#kb editor::GoToDefinition} (or `Cmd+Click` / `Ctrl+Click`). If there are multiple definitions, they open in a multibuffer.
 
+## Edit History
+
+Use {#action workspace::GoToPreviousEditLocation} ({#kb workspace::GoToPreviousEditLocation}) and {#action workspace::GoToNextEditLocation} ({#kb workspace::GoToNextEditLocation}) to revisit edits across files and panes. Zed reopens closed files when needed and opens the source file for edits made in a multibuffer. Use {#action workspace::GoToLastEditLocation} from the command palette to jump straight to the latest edit, or assign it a shortcut in your [keymap](./key-bindings.md).
+
+The default Zed keymap uses `Ctrl+Shift+Backspace` and `Ctrl+Alt+Shift+Backspace` on Linux and Windows, and the same shortcuts with `Cmd` on macOS. For changes within the current editor, you can bind `editor::GoToPreviousChange` and `editor::GoToNextChange`. In Vim mode, `g ;` and `g ,` continue to use the editor's change list.
+
+Consecutive edits on the same line are grouped. Undo and redo count as edits. Editing after a jump adds to the end of the history and keeps earlier entries. Cursor moves and file switches leave the edit history alone.
+
+The workspace keeps up to 1,024 locations for the current session. History covers edits made through file-backed editors. External file changes, collaborators' edits, and project-level changes applied directly to buffers, such as multi-file LSP edits, are outside its scope.
+
 ## Go to Symbol
 
 - **Current file:** {#kb outline::Toggle} opens an outline of symbols in the active file
