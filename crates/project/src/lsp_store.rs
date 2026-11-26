@@ -5161,6 +5161,9 @@ impl LspStore {
                     }
                 }
             }
+            BufferStoreEvent::BufferDropped(buffer_id) => {
+                self.cleanup_buffer_lsp_data(*buffer_id);
+            }
             _ => {}
         }
     }
@@ -5427,8 +5430,7 @@ impl LspStore {
                     *refcount
                 };
                 if refcount == 0 {
-                    lsp_store.lsp_data.remove(&buffer_id);
-                    lsp_store.buffer_reload_tasks.remove(&buffer_id);
+                    lsp_store.cleanup_buffer_lsp_data(buffer_id);
                     let local = lsp_store.as_local_mut().unwrap();
                     local.registered_buffers.remove(&buffer_id);
 
@@ -8035,7 +8037,7 @@ impl LspStore {
     pub fn completions(
         &self,
         buffer: &Entity<Buffer>,
-        position: PointUtf16,
+        position: Anchor,
         context: CompletionContext,
         cx: &mut Context<Self>,
     ) -> Task<Result<Vec<CompletionResponse>>> {
@@ -8064,6 +8066,7 @@ impl LspStore {
                 return Task::ready(Ok(Vec::new()));
             }
 
+            let requested_token = RequestedCompletionToken::new(position, &snapshot);
             let language = buffer.read(cx).language().cloned();
 
             let buffer = buffer.clone();
@@ -8119,7 +8122,11 @@ impl LspStore {
                         })
                         .collect::<Vec<_>>(),
                 );
-                Ok(requests.await.into_iter().flatten().collect::<Vec<_>>())
+                let mut responses = requests.await.into_iter().flatten().collect::<Vec<_>>();
+                buffer.read_with(cx, |buffer, _| {
+                    requested_token.retain_valid_completions(&mut responses, &buffer.snapshot())
+                });
+                Ok(responses)
             })
         } else if let Some(local) = self.as_local() {
             let snapshot = buffer.read(cx).snapshot();
@@ -8138,6 +8145,7 @@ impl LspStore {
                 context: context.clone(),
                 server_id: None,
             };
+            let requested_token = RequestedCompletionToken::new(position, &snapshot);
             let server_ids: Vec<_> = buffer.update(cx, |buffer, cx| {
                 local
                     .language_servers_for_buffer(buffer, cx)
@@ -8228,7 +8236,11 @@ impl LspStore {
 
                 let responses: Vec<Option<CompletionResponse>> = join_all(futures).await;
 
-                Ok(responses.into_iter().flatten().collect())
+                let mut responses = responses.into_iter().flatten().collect::<Vec<_>>();
+                buffer.read_with(cx, |buffer, _| {
+                    requested_token.retain_valid_completions(&mut responses, &buffer.snapshot())
+                });
+                Ok(responses)
             })
         } else {
             Task::ready(Err(anyhow!("No upstream client or local language server")))
@@ -10960,7 +10972,7 @@ impl LspStore {
         let buffer_handle = this.update(&mut cx, |this, cx| {
             this.buffer_store.read(cx).get_existing(buffer_id)
         })?;
-        let request = GetCompletions::from_proto(
+        let mut request = GetCompletions::from_proto(
             envelope.payload,
             this.clone(),
             buffer_handle.clone(),
@@ -10968,14 +10980,21 @@ impl LspStore {
         )
         .await?;
 
-        let server_to_query = match request.server_id {
-            Some(server_id) => LanguageServerToQuery::Other(server_id),
-            None => LanguageServerToQuery::FirstCapable,
-        };
-
         let response = this
-            .update(&mut cx, |this, cx| {
-                this.request_lsp(buffer_handle.clone(), server_to_query, request, cx)
+            .update(&mut cx, |lsp_store, cx| {
+                let server_to_query = match request.server_id {
+                    Some(server_id) => {
+                        request.context = lsp_store.completion_context_for_server(
+                            buffer_handle.read(cx),
+                            server_id,
+                            request.context.clone(),
+                            cx,
+                        );
+                        LanguageServerToQuery::Other(server_id)
+                    }
+                    None => LanguageServerToQuery::FirstCapable,
+                };
+                lsp_store.request_lsp(buffer_handle.clone(), server_to_query, request, cx)
             })
             .await?;
         this.update(&mut cx, |this, cx| {
@@ -14492,6 +14511,11 @@ impl LspStore {
         }
     }
 
+    fn cleanup_buffer_lsp_data(&mut self, buffer_id: BufferId) {
+        self.lsp_data.remove(&buffer_id);
+        self.buffer_reload_tasks.remove(&buffer_id);
+    }
+
     pub fn result_id_for_buffer_pull(
         &self,
         server_id: LanguageServerId,
@@ -16979,6 +17003,8 @@ pub enum CompletionDocumentation {
     MultiLinePlainText(SharedString),
     /// Markdown documentation.
     MultiLineMarkdown(SharedString),
+    /// Markdown displayed as a noninteractive label.
+    NonInteractiveMarkdown(SharedString),
     /// Both single line and multiple lines of plain text documentation.
     SingleLineAndMultiLinePlainText {
         single_line: SharedString,
@@ -16993,7 +17019,8 @@ impl CompletionDocumentation {
             CompletionDocumentation::Undocumented => "".into(),
             CompletionDocumentation::SingleLine(s) => s.clone(),
             CompletionDocumentation::MultiLinePlainText(s) => s.clone(),
-            CompletionDocumentation::MultiLineMarkdown(s) => s.clone(),
+            CompletionDocumentation::MultiLineMarkdown(s)
+            | CompletionDocumentation::NonInteractiveMarkdown(s) => s.clone(),
             CompletionDocumentation::SingleLineAndMultiLinePlainText { single_line, .. } => {
                 single_line.clone()
             }
