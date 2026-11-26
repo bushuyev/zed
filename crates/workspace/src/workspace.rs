@@ -1,5 +1,6 @@
 pub mod active_file_name;
 pub mod dock;
+mod edit_history;
 pub mod history_manager;
 pub mod invalid_item_view;
 pub mod item;
@@ -49,6 +50,8 @@ use client::{
 };
 use collections::{HashMap, HashSet, TypeIdHashMap, hash_map};
 use dock::{Dock, DockPosition, PanelButtons, PanelHandle, RESIZE_HANDLE_SIZE};
+pub use edit_history::EditLocation;
+use edit_history::{EditHistory, EditHistoryDirection, MAX_EDIT_HISTORY_ENTRIES};
 use fs::Fs;
 use futures::{
     Future, FutureExt, StreamExt,
@@ -411,6 +414,12 @@ actions!(
         ClearAllNotifications,
         /// Clears all navigation history, including forward/backward navigation, recently opened files, and recently closed tabs. **This action is irreversible**.
         ClearNavigationHistory,
+        /// Navigates to the previous text edit in the workspace.
+        GoToPreviousEditLocation,
+        /// Navigates to the next text edit in the workspace.
+        GoToNextEditLocation,
+        /// Navigates to the most recent text edit in the workspace.
+        GoToLastEditLocation,
         /// Closes the active dock.
         CloseActiveDock,
         /// Closes all docks.
@@ -1663,6 +1672,9 @@ pub struct Workspace {
     right_dock: Entity<Dock>,
     panes: Vec<Entity<Pane>>,
     panes_by_item: HashMap<EntityId, WeakEntity<Pane>>,
+    edit_history: EditHistory<EditLocation>,
+    pending_edit_navigation: VecDeque<EditHistoryDirection>,
+    edit_history_navigation: Option<Task<()>>,
     active_pane: Entity<Pane>,
     last_active_center_pane: Option<WeakEntity<Pane>>,
     last_active_view_id: Option<proto::ViewId>,
@@ -2160,6 +2172,9 @@ impl Workspace {
             center,
             panes: vec![center_pane.clone()],
             panes_by_item: Default::default(),
+            edit_history: EditHistory::new(MAX_EDIT_HISTORY_ENTRIES),
+            pending_edit_navigation: VecDeque::new(),
+            edit_history_navigation: None,
             active_pane: center_pane.clone(),
             last_active_center_pane: Some(center_pane.downgrade()),
             last_active_view_id: None,
@@ -8476,6 +8491,21 @@ impl Workspace {
             .on_action(cx.listener(Self::close_all_items_and_panes))
             .on_action(cx.listener(Self::close_item_in_all_panes))
             .on_action(cx.listener(Self::save_all))
+            .on_action(
+                cx.listener(|workspace, _: &GoToPreviousEditLocation, window, cx| {
+                    workspace.navigate_edit_history(EditHistoryDirection::Previous, window, cx);
+                }),
+            )
+            .on_action(
+                cx.listener(|workspace, _: &GoToNextEditLocation, window, cx| {
+                    workspace.navigate_edit_history(EditHistoryDirection::Next, window, cx);
+                }),
+            )
+            .on_action(
+                cx.listener(|workspace, _: &GoToLastEditLocation, window, cx| {
+                    workspace.navigate_edit_history(EditHistoryDirection::Last, window, cx);
+                }),
+            )
             .on_action(cx.listener(Self::send_keystrokes))
             .on_action(cx.listener(Self::add_folder_to_project))
             .on_action(cx.listener(Self::follow_next_collaborator))

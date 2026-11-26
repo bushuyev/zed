@@ -54,8 +54,8 @@ use util::{
 };
 use workspace::item::{Dedup, ItemSettings, SerializableItem, TabContentParams};
 use workspace::{
-    CollaboratorId, ItemId, ItemNavHistory, OpenOptions, OpenVisible, ToolbarItemLocation, ViewId,
-    Workspace, WorkspaceId,
+    CollaboratorId, EditLocation, ItemId, ItemNavHistory, OpenOptions, OpenVisible,
+    ToolbarItemLocation, ViewId, Workspace, WorkspaceId,
     invalid_item_view::InvalidItemView,
     item::{FollowableItem, Item, ItemBufferKind, ItemEvent, ProjectItem, SaveOptions},
     searchable::{
@@ -657,7 +657,26 @@ impl Item for Editor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        if let Some(data) = data.downcast_ref::<NavigationData>() {
+        if let Some(location) = data.downcast_ref::<EditLocation>() {
+            let Some(buffer) = self.buffer.read(cx).as_singleton() else {
+                return false;
+            };
+            let buffer = buffer.read(cx);
+            let point = if buffer.can_resolve(&location.anchor) {
+                location.anchor.to_point(buffer)
+            } else {
+                buffer.clip_point(location.point, Bias::Left)
+            };
+            self.change_selections(
+                SelectionEffects::scroll(Autoscroll::fit())
+                    .nav_history(false)
+                    .unfold(),
+                window,
+                cx,
+                |selections| selections.select_ranges([point..point]),
+            );
+            true
+        } else if let Some(data) = data.downcast_ref::<NavigationData>() {
             let newest_selection = self.selections.newest::<Point>(&self.display_snapshot(cx));
             let buffer = self.buffer.read(cx).read(cx);
             let offset = if buffer.can_resolve(&data.cursor_anchor) {

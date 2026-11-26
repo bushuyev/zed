@@ -456,6 +456,11 @@ impl Editor {
                             last_edit_range.end.bias_right(&snapshot)
                         };
 
+                        let before = if self.workspace_edit_transaction.is_none() {
+                            self.buffers_before_workspace_edit(cx)
+                        } else {
+                            Vec::new()
+                        };
                         self.buffer.update(cx, |buffer, cx| {
                             buffer.edit(edits.iter().cloned(), None, cx)
                         });
@@ -479,6 +484,7 @@ impl Editor {
                         self.change_selections(SelectionEffects::no_scroll(), window, cx, |s| {
                             s.select_anchor_ranges([cursor_target..cursor_target]);
                         });
+                        self.record_workspace_edit(before, true, cx);
 
                         let selections = self.selections.disjoint_anchors_arc();
                         if let Some(transaction_id_now) =

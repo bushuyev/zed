@@ -275,9 +275,9 @@ use ui::{
 use ui_input::ErasedEditor;
 use util::{RangeExt, ResultExt, TryFutureExt, maybe, post_inc};
 use workspace::{
-    CollaboratorId, Item as WorkspaceItem, ItemId, ItemNavHistory, NavigationEntry, OpenInTerminal,
-    OpenTerminal, Pane, RestoreOnStartupBehavior, SERIALIZATION_THROTTLE_TIME, SplitDirection,
-    TabBarSettings, Toast, ViewId, Workspace, WorkspaceId, WorkspaceSettings,
+    CollaboratorId, EditLocation, Item as WorkspaceItem, ItemId, ItemNavHistory, NavigationEntry,
+    OpenInTerminal, OpenTerminal, Pane, RestoreOnStartupBehavior, SERIALIZATION_THROTTLE_TIME,
+    SplitDirection, TabBarSettings, Toast, ViewId, Workspace, WorkspaceId, WorkspaceSettings,
     item::{ItemBufferKind, ItemHandle, PreviewTabsSettings, SaveOptions},
     notifications::{DetachAndPromptErr, NotificationId, NotifyResultExt, NotifyTaskExt},
     searchable::{SearchEvent, SelectSearchOptions},
@@ -999,6 +999,7 @@ pub struct Editor {
     select_next_state: Option<SelectNextState>,
     select_prev_state: Option<SelectNextState>,
     selection_history: SelectionHistory,
+    workspace_edit_transaction: Option<WorkspaceEditTransaction>,
     defer_selection_effects: bool,
     deferred_selection_effects_state: Option<DeferredSelectionEffectsState>,
     autoclose_regions: Vec<AutocloseRegion>,
@@ -1467,6 +1468,17 @@ struct SelectionHistory {
     mode: SelectionHistoryMode,
     undo_stack: VecDeque<SelectionHistoryEntry>,
     redo_stack: VecDeque<SelectionHistoryEntry>,
+}
+
+struct WorkspaceEditTransaction {
+    depth: usize,
+    buffers: Vec<BeforeWorkspaceEdit>,
+}
+
+struct BeforeWorkspaceEdit {
+    buffer_id: BufferId,
+    version: clock::Global,
+    text: Rope,
 }
 
 impl SelectionHistory {
@@ -2387,6 +2399,7 @@ impl Editor {
             select_next_state: None,
             select_prev_state: None,
             selection_history: SelectionHistory::default(),
+            workspace_edit_transaction: None,
             defer_selection_effects: false,
             deferred_selection_effects_state: None,
             autoclose_regions: Vec::new(),
@@ -8003,6 +8016,7 @@ impl Editor {
             return;
         }
 
+        let before = self.buffers_before_workspace_edit(cx);
         if let Some(transaction_id) = self.buffer.update(cx, |buffer, cx| buffer.undo(cx)) {
             let transaction = self.selection_history.transaction(transaction_id);
             if transaction.is_none() {
@@ -8024,6 +8038,7 @@ impl Editor {
                 window,
                 cx,
             );
+            self.record_workspace_edit(before, false, cx);
             cx.emit(EditorEvent::Edited { transaction_id });
             cx.emit(EditorEvent::TransactionUndone { transaction_id });
         }
@@ -8034,6 +8049,7 @@ impl Editor {
             return;
         }
 
+        let before = self.buffers_before_workspace_edit(cx);
         if let Some(transaction_id) = self.buffer.update(cx, |buffer, cx| buffer.redo(cx)) {
             let selections =
                 self.selection_history
@@ -8053,6 +8069,7 @@ impl Editor {
                 window,
                 cx,
             );
+            self.record_workspace_edit(before, false, cx);
             cx.emit(EditorEvent::Edited { transaction_id });
         }
     }
@@ -8794,6 +8811,11 @@ impl Editor {
             .buffer
             .update(cx, |buffer, cx| buffer.start_transaction_at(now, cx))
         {
+            let buffers = self.buffers_before_workspace_edit(cx);
+            if !buffers.is_empty() {
+                self.workspace_edit_transaction =
+                    Some(WorkspaceEditTransaction { depth: 1, buffers });
+            }
             self.selection_history.insert_transaction(
                 tx_id,
                 self.selections.disjoint_anchors_arc(),
@@ -8804,6 +8826,9 @@ impl Editor {
             });
             Some(tx_id)
         } else {
+            if let Some(edit) = &mut self.workspace_edit_transaction {
+                edit.depth += 1;
+            }
             None
         }
     }
@@ -8813,6 +8838,14 @@ impl Editor {
         now: Instant,
         cx: &mut Context<Self>,
     ) -> Option<TransactionId> {
+        let before = if let Some(edit) = &mut self.workspace_edit_transaction {
+            edit.depth -= 1;
+            (edit.depth == 0)
+                .then(|| self.workspace_edit_transaction.take())
+                .flatten()
+        } else {
+            None
+        };
         if let Some(transaction_id) = self
             .buffer
             .update(cx, |buffer, cx| buffer.end_transaction_at(now, cx))
@@ -8824,11 +8857,99 @@ impl Editor {
                 log::error!("unexpectedly ended a transaction that wasn't started by this editor");
             }
 
+            if let Some(before) = before {
+                self.record_workspace_edit(before.buffers, true, cx);
+            }
             cx.emit(EditorEvent::Edited { transaction_id });
             Some(transaction_id)
         } else {
             None
         }
+    }
+
+    fn buffers_before_workspace_edit(&self, cx: &App) -> Vec<BeforeWorkspaceEdit> {
+        if self.workspace.is_none() || !self.mode.is_full() {
+            return Vec::new();
+        }
+        self.buffer
+            .read(cx)
+            .all_buffers_iter()
+            .filter_map(|buffer| {
+                let buffer = buffer.read(cx);
+                let file = buffer.file()?;
+                if matches!(file.disk_state(), language::DiskState::Historic { .. }) {
+                    return None;
+                }
+                Some(BeforeWorkspaceEdit {
+                    buffer_id: buffer.remote_id(),
+                    version: buffer.version(),
+                    text: buffer.as_rope().clone(),
+                })
+            })
+            .collect()
+    }
+
+    fn record_workspace_edit(
+        &self,
+        before: Vec<BeforeWorkspaceEdit>,
+        group: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((workspace, _)) = self.workspace.as_ref().filter(|_| !before.is_empty()) else {
+            return;
+        };
+        let multibuffer = self.buffer.read(cx);
+        let caret =
+            multibuffer.text_anchor_for_position(self.selections.newest_anchor().head(), cx);
+        let locations = before
+            .into_iter()
+            .filter_map(|before| {
+                let buffer = multibuffer.buffer(before.buffer_id)?;
+                let document = buffer.read(cx);
+                let caret = caret.as_ref().and_then(|(caret_buffer, anchor)| {
+                    (caret_buffer == &buffer && document.can_resolve(anchor))
+                        .then(|| anchor.to_offset(document))
+                });
+                // Undo grouping can combine several editor transactions under one ID.
+                // Comparing against the pre-edit version gives only this operation's changes.
+                let mut changed = document
+                    .edits_since::<usize>(&before.version)
+                    .filter(|edit| {
+                        edit.old.len() != edit.new.len()
+                            || !before
+                                .text
+                                .chunks_in_range(edit.old.clone())
+                                .flat_map(str::bytes)
+                                .eq(document
+                                    .text_for_range(edit.new.clone())
+                                    .flat_map(str::bytes))
+                    });
+                let first = changed.next()?;
+                let offset = caret
+                    .filter(|offset| {
+                        (first.new.start..=first.new.end).contains(offset)
+                            || changed.any(|edit| (edit.new.start..=edit.new.end).contains(offset))
+                    })
+                    .unwrap_or(first.new.start);
+                EditLocation::new(
+                    &buffer,
+                    document.offset_to_point(offset),
+                    cx.entity_id(),
+                    cx,
+                )
+            })
+            .collect::<Vec<_>>();
+        if locations.is_empty() {
+            return;
+        }
+        let workspace = workspace.clone();
+        cx.defer(move |cx| {
+            workspace
+                .update(cx, |workspace, cx| {
+                    workspace.record_edit_locations(locations, group, cx)
+                })
+                .ok();
+        });
     }
 
     pub fn modify_transaction_selection_history(
