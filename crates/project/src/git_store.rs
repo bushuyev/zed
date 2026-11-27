@@ -120,6 +120,8 @@ pub struct GitStore {
     buffer_ids_by_index_text_buffer_id: HashMap<BufferId, BufferId>,
     shared_diffs: HashMap<proto::PeerId, HashMap<BufferId, SharedDiffs>>,
     object_read_limiter: Arc<Semaphore>,
+    pending_force_reload: Option<Shared<Task<Result<(), String>>>>,
+    running_force_reload: Option<Shared<Task<Result<(), String>>>>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -855,6 +857,7 @@ pub struct Repository {
     // For a local repository, holds paths that have had worktree events since the last status scan completed,
     // and that should be examined during the next status scan.
     paths_needing_status_update: Vec<Vec<RepoPath>>,
+    pending_scan: Option<PendingRepositoryScan>,
     job_sender: mpsc::UnboundedSender<GitJob>,
     _worker_task: Task<()>,
     active_jobs: HashMap<JobId, JobInfo>,
@@ -870,6 +873,12 @@ pub struct Repository {
     commit_data_handler: CommitDataHandlerState,
     commit_data: HashMap<Oid, CommitDataState>,
     auto_fetch: AutoFetchState,
+}
+
+struct PendingRepositoryScan {
+    result: Shared<oneshot::Receiver<Result<(), String>>>,
+    reload_diffs: bool,
+    updates_tx: Option<mpsc::UnboundedSender<DownstreamUpdate>>,
 }
 
 struct AutoFetchState {
@@ -1207,6 +1216,8 @@ impl GitStore {
             loading_diffs: HashMap::default(),
             shared_diffs: HashMap::default(),
             object_read_limiter: Arc::new(Semaphore::new(MAX_CONCURRENT_OBJECT_READS)),
+            pending_force_reload: None,
+            running_force_reload: None,
             diffs: HashMap::default(),
             buffer_ids_by_index_text_buffer_id: HashMap::default(),
         }
@@ -2742,9 +2753,16 @@ impl GitStore {
                         .entry(repo_id)
                         .or_default()
                         .extend(merged_worktree_ids);
-                    let path_changed = update.old_work_directory_abs_path.as_ref()
-                        != update.new_work_directory_abs_path.as_ref();
-                    if path_changed
+                    let backend_changed = {
+                        let repo = existing.read(cx);
+                        repo.work_directory_abs_path != new_work_directory_abs_path
+                            || Some(&repo.dot_git_abs_path) != update.dot_git_abs_path.as_ref()
+                            || Some(&repo.repository_dir_abs_path)
+                                != update.repository_dir_abs_path.as_ref()
+                            || Some(&repo.common_dir_abs_path)
+                                != update.common_dir_abs_path.as_ref()
+                    };
+                    if backend_changed
                         && let Some(dot_git_abs_path) = update.dot_git_abs_path.clone()
                         && let Some(repository_dir_abs_path) =
                             update.repository_dir_abs_path.clone()
@@ -3311,6 +3329,99 @@ impl GitStore {
 
     pub fn repositories(&self) -> &HashMap<RepositoryId, Entity<Repository>> {
         &self.repositories
+    }
+
+    pub fn is_force_reloading(&self) -> bool {
+        self.pending_force_reload.is_some() || self.running_force_reload.is_some()
+    }
+
+    pub fn force_reload(&mut self, cx: &mut Context<Self>) -> Task<Result<()>> {
+        if !self.is_local() {
+            return Task::ready(Err(anyhow!(
+                "manual Git refresh is available in local projects"
+            )));
+        }
+        let pending = self
+            .pending_force_reload
+            .get_or_insert_with(|| {
+                let running = self.running_force_reload.clone();
+                cx.spawn(async move |git_store, cx| {
+                    if let Some(running) = running {
+                        running.await.ok();
+                    }
+                    let result = async {
+                        git_store.update(cx, |git_store, _| {
+                            git_store.running_force_reload = git_store.pending_force_reload.take();
+                        })?;
+                        Self::reload_project_git(&git_store, cx).await
+                    }
+                    .await;
+                    git_store
+                        .update(cx, |git_store, _| {
+                            git_store.running_force_reload.take();
+                        })
+                        .ok();
+                    result.map_err(|error| format!("{error:#}"))
+                })
+                .shared()
+            })
+            .clone();
+        cx.background_spawn(async move { pending.await.map_err(|error| anyhow!("{error}")) })
+    }
+
+    async fn reload_project_git(git_store: &WeakEntity<Self>, cx: &mut AsyncApp) -> Result<()> {
+        let started = Instant::now();
+        let worktrees = git_store.read_with(cx, |git_store, cx| {
+            git_store
+                .worktree_store
+                .read(cx)
+                .worktrees()
+                .map(|worktree| worktree.downgrade())
+                .collect::<Vec<_>>()
+        })?;
+        let mut failures = Vec::new();
+        for worktree in worktrees {
+            let Ok(Some((path, rescan))) = worktree.read_with(cx, |worktree, cx| {
+                let local = worktree.as_local()?;
+                Some((local.abs_path().to_path_buf(), local.rescan_from_disk(cx)))
+            }) else {
+                continue;
+            };
+            let started = Instant::now();
+            match rescan.await {
+                Ok(()) => log::debug!("reconciled worktree {path:?} in {:?}", started.elapsed()),
+                Err(error) => failures.push(format!("{}: {error:#}", path.display())),
+            }
+        }
+
+        let repositories = git_store.update(cx, |git_store, cx| {
+            git_store.activate_parked_repositories(|_| true, cx);
+            git_store
+                .repositories
+                .values()
+                .map(Entity::downgrade)
+                .collect::<Vec<_>>()
+        })?;
+        for repository in repositories {
+            let Ok((path, scan)) = repository.update(cx, |repository, cx| {
+                (
+                    repository.work_directory_abs_path.clone(),
+                    repository.refresh_git_state(true, cx),
+                )
+            }) else {
+                continue;
+            };
+            if let Err(error) = scan.await {
+                failures.push(format!("{}: {error:#}", path.display()));
+            }
+        }
+        log::debug!(
+            "project Git reload finished in {:?}, {} failures",
+            started.elapsed(),
+            failures.len()
+        );
+        anyhow::ensure!(failures.is_empty(), "{}", failures.join("\n"));
+        Ok(())
     }
 
     /// The label to show for each repository, disambiguated against every other
@@ -6649,6 +6760,7 @@ impl Repository {
             .shared();
         self.job_sender.close_channel();
         self._worker_task = Task::ready(());
+        self.pending_scan = None;
         // Loads queued on the old worker are canceled with it, so later loads need a new job.
         self.pending_diff_base_loads = Default::default();
         self.active_jobs.clear();
@@ -6732,6 +6844,7 @@ impl Repository {
             commit_message_buffer: None,
             askpass_delegates: Default::default(),
             paths_needing_status_update: Default::default(),
+            pending_scan: None,
             latest_askpass_id: 0,
             job_sender: mpsc::unbounded().0,
             job_id: 0,
@@ -6783,6 +6896,7 @@ impl Repository {
             object_read_limiter,
             pending_ops: Default::default(),
             paths_needing_status_update: Default::default(),
+            pending_scan: None,
             job_sender,
             _worker_task: worker_task,
             repository_state,
@@ -6828,196 +6942,212 @@ impl Repository {
 
     fn reload_buffer_diff_bases(&mut self, cx: &mut Context<Self>) {
         let this = cx.weak_entity();
-        let git_store = self.git_store.clone();
-        let _ = self.send_keyed_job(
+        drop(self.send_keyed_job(
             "reload_buffer_diff_bases",
             Some(GitJobKey::ReloadBufferDiffBases),
             None,
             |state, mut cx| async move {
                 let RepositoryState::Local(LocalRepositoryState { backend, .. }) = state else {
-                    log::error!("tried to recompute diffs for a non-local repository");
-                    return Ok(());
+                    return;
                 };
-
-                let Some(this) = this.upgrade() else {
-                    return Ok(());
-                };
-
-                let repo_diff_state_updates = this.update(&mut cx, |this, cx| {
-                    git_store.update(cx, |git_store, cx| {
-                        git_store
-                            .diffs
-                            .iter()
-                            .filter_map(|(buffer_id, diff_state)| {
-                                let buffer_store = git_store.buffer_store.read(cx);
-                                let buffer = buffer_store.get(*buffer_id)?;
-                                let file = File::from_dyn(buffer.read(cx).file())?;
-                                let abs_path = file.worktree.read(cx).absolutize(&file.path);
-                                let repo_path = this.abs_path_to_repo_path(&abs_path)?;
-                                let is_symlink = GitStore::file_is_symlink(file, cx);
-                                log::debug!(
-                                    "start reload diff bases for repo path {}",
-                                    repo_path.as_unix_str()
-                                );
-                                diff_state.update(cx, |diff_state, _| {
-                                    let has_unstaged_diff = diff_state
-                                        .unstaged_diff
-                                        .as_ref()
-                                        .is_some_and(|diff| diff.is_upgradable());
-                                    let has_staged_diff = diff_state
-                                        .staged_diff
-                                        .as_ref()
-                                        .is_some_and(|(diff, _)| diff.is_upgradable());
-                                    let has_uncommitted_diff = diff_state
-                                        .uncommitted_diff
-                                        .as_ref()
-                                        .is_some_and(|set| set.is_upgradable());
-
-                                    Some((
-                                        buffer,
-                                        repo_path,
-                                        is_symlink,
-                                        (has_unstaged_diff || has_staged_diff)
-                                            .then(|| diff_state.index_text.clone()),
-                                        (has_staged_diff || has_uncommitted_diff)
-                                            .then(|| diff_state.head_text.clone()),
-                                    ))
-                                })
-                            })
-                            .collect::<Vec<_>>()
-                    })
-                })?;
-
-                let buffer_diff_base_changes = cx
-                    .background_spawn(async move {
-                        let mut revision_groups = Vec::new();
-                        for (_, repo_path, is_symlink, current_index_text, current_head_text) in
-                            &repo_diff_state_updates
-                        {
-                            let mut revisions = Vec::new();
-                            if current_index_text.is_some() && !*is_symlink {
-                                revisions.push(format!(":{}", repo_path.as_unix_str()));
-                            }
-                            if current_head_text.is_some() && !*is_symlink {
-                                revisions.push(format!("HEAD:{}", repo_path.as_unix_str()));
-                            }
-                            revision_groups.push(revisions);
-                        }
-                        let loaded_groups =
-                            load_revision_groups(backend.as_ref(), revision_groups).await;
-
-                        let mut changes = Vec::new();
-                        for (
-                            (buffer, _, is_symlink, current_index_text, current_head_text),
-                            loaded_revisions,
-                        ) in repo_diff_state_updates.iter().zip(loaded_groups)
-                        {
-                            // A buffer whose texts fail to load keeps its current diff bases.
-                            let Some(loaded_revisions) = loaded_revisions.log_err() else {
-                                changes.push((buffer.clone(), None));
-                                continue;
-                            };
-                            let mut loaded_revisions = loaded_revisions.into_iter();
-                            let index_text = (current_index_text.is_some() && !*is_symlink)
-                                .then(|| loaded_revisions.next().flatten())
-                                .flatten()
-                                .and_then(|bytes| decode_git_text(bytes).log_err());
-
-                            let head_text = (current_head_text.is_some() && !*is_symlink)
-                                .then(|| loaded_revisions.next().flatten())
-                                .flatten()
-                                .and_then(|bytes| decode_git_text(bytes).log_err());
-
-                            let change =
-                                match (current_index_text.as_ref(), current_head_text.as_ref()) {
-                                    (Some(current_index), Some(current_head)) => {
-                                        let index_changed =
-                                            index_text.as_deref() != current_index.as_deref();
-                                        let head_changed =
-                                            head_text.as_deref() != current_head.as_deref();
-                                        if index_changed && head_changed {
-                                            if index_text == head_text {
-                                                Some(DiffBasesChange::SetBoth(head_text))
-                                            } else {
-                                                Some(DiffBasesChange::SetEach {
-                                                    index: index_text,
-                                                    head: head_text,
-                                                })
-                                            }
-                                        } else if index_changed {
-                                            Some(DiffBasesChange::SetIndex(index_text))
-                                        } else if head_changed {
-                                            Some(DiffBasesChange::SetHead(head_text))
-                                        } else {
-                                            None
-                                        }
-                                    }
-                                    (Some(current_index), None) => {
-                                        let index_changed =
-                                            index_text.as_deref() != current_index.as_deref();
-                                        index_changed
-                                            .then_some(DiffBasesChange::SetIndex(index_text))
-                                    }
-                                    (None, Some(current_head)) => {
-                                        let head_changed =
-                                            head_text.as_deref() != current_head.as_deref();
-                                        head_changed.then_some(DiffBasesChange::SetHead(head_text))
-                                    }
-                                    (None, None) => None,
-                                };
-
-                            changes.push((buffer.clone(), change))
-                        }
-                        changes
-                    })
-                    .await;
-
-                git_store.update(&mut cx, |git_store, cx| {
-                    for (buffer, diff_bases_change) in buffer_diff_base_changes {
-                        let buffer_snapshot = buffer.read(cx).text_snapshot();
-                        let buffer_id = buffer_snapshot.remote_id();
-                        let Some(diff_state) = git_store.diffs.get(&buffer_id) else {
-                            continue;
-                        };
-
-                        let downstream_client = git_store.downstream_client();
-                        diff_state.update(cx, |diff_state, cx| {
-                            use proto::update_diff_bases::Mode;
-
-                            if let Some((client, project_id)) = downstream_client {
-                                let (staged_text, committed_text, mode) =
-                                    match diff_bases_change.clone() {
-                                        Some(DiffBasesChange::SetIndex(index)) => {
-                                            (index, None, Mode::IndexOnly)
-                                        }
-                                        Some(DiffBasesChange::SetHead(head)) => {
-                                            (None, head, Mode::HeadOnly)
-                                        }
-                                        Some(DiffBasesChange::SetEach { index, head }) => {
-                                            (index, head, Mode::IndexAndHead)
-                                        }
-                                        Some(DiffBasesChange::SetBoth(text)) => {
-                                            (None, text, Mode::IndexMatchesHead)
-                                        }
-                                        None => (None, None, Mode::Unchanged),
-                                    };
-                                client
-                                    .send(proto::UpdateDiffBases {
-                                        project_id: project_id.to_proto(),
-                                        buffer_id: buffer_id.to_proto(),
-                                        staged_text,
-                                        committed_text,
-                                        mode: mode as i32,
-                                    })
-                                    .log_err();
-                            }
-
-                            diff_state.diff_bases_changed(buffer_snapshot, diff_bases_change, cx);
-                        });
-                    }
-                })
+                if let Some(this) = this.upgrade() {
+                    Self::refresh_buffer_diff_bases(this, backend, false, &mut cx)
+                        .await
+                        .log_err();
+                }
             },
-        );
+        ));
+    }
+
+    async fn refresh_buffer_diff_bases(
+        this: Entity<Self>,
+        backend: Arc<dyn GitRepository>,
+        wait_for_diffs: bool,
+        cx: &mut AsyncApp,
+    ) -> Result<()> {
+        let git_store = this.read_with(cx, |repository, _| repository.git_store.clone());
+        let repo_diff_state_updates = git_store.read_with(cx, |git_store, cx| {
+            git_store
+                .diffs
+                .iter()
+                .filter_map(|(buffer_id, diff_state)| {
+                    let (repo, repo_path) =
+                        git_store.repository_and_path_for_buffer_id(*buffer_id, cx)?;
+                    if repo != this {
+                        return None;
+                    }
+                    let buffer = git_store.buffer_store.read(cx).get(*buffer_id)?;
+                    let file = File::from_dyn(buffer.read(cx).file())?;
+                    let is_symlink = GitStore::file_is_symlink(file, cx);
+                    let diff_state = diff_state.read(cx);
+                    let has_unstaged_diff = diff_state
+                        .unstaged_diff
+                        .as_ref()
+                        .is_some_and(|diff| diff.is_upgradable());
+                    let has_staged_diff = diff_state
+                        .staged_diff
+                        .as_ref()
+                        .is_some_and(|(diff, _)| diff.is_upgradable());
+                    let has_uncommitted_diff = diff_state
+                        .uncommitted_diff
+                        .as_ref()
+                        .is_some_and(|diff| diff.is_upgradable());
+                    Some((
+                        buffer,
+                        repo_path,
+                        is_symlink,
+                        (has_unstaged_diff || has_staged_diff)
+                            .then(|| diff_state.index_text.clone()),
+                        (has_staged_diff || has_uncommitted_diff)
+                            .then(|| diff_state.head_text.clone()),
+                    ))
+                })
+                .collect::<Vec<_>>()
+        })?;
+
+        let (buffer_diff_base_changes, errors) = cx
+            .background_spawn(async move {
+                let mut revision_groups = Vec::new();
+                for (_, repo_path, is_symlink, current_index_text, current_head_text) in
+                    &repo_diff_state_updates
+                {
+                    let mut revisions = Vec::new();
+                    if current_index_text.is_some() && !*is_symlink {
+                        revisions.push(format!(":{}", repo_path.as_unix_str()));
+                    }
+                    if current_head_text.is_some() && !*is_symlink {
+                        revisions.push(format!("HEAD:{}", repo_path.as_unix_str()));
+                    }
+                    revision_groups.push(revisions);
+                }
+                let loaded_groups = load_revision_groups(backend.as_ref(), revision_groups).await;
+
+                let mut changes = Vec::new();
+                let mut errors = Vec::new();
+                for (
+                    (buffer, repo_path, is_symlink, current_index_text, current_head_text),
+                    loaded_revisions,
+                ) in repo_diff_state_updates.iter().zip(loaded_groups)
+                {
+                    // A buffer whose texts fail to load keeps its current diff bases.
+                    let loaded_revisions = match loaded_revisions {
+                        Ok(revisions) => revisions,
+                        Err(error) => {
+                            errors.push(format!("{}: {error:#}", repo_path.as_unix_str()));
+                            continue;
+                        }
+                    };
+                    let mut loaded_revisions = loaded_revisions.into_iter();
+                    let mut resolve_text = |load| {
+                        (load && !*is_symlink)
+                            .then(|| loaded_revisions.next().flatten())
+                            .flatten()
+                            .map(decode_git_text)
+                            .transpose()
+                    };
+                    let index_text = resolve_text(current_index_text.is_some());
+                    let head_text = resolve_text(current_head_text.is_some());
+                    let (index_text, head_text) = match (index_text, head_text) {
+                        (Ok(index), Ok(head)) => (index, head),
+                        (Err(error), _) | (_, Err(error)) => {
+                            errors.push(format!("{}: {error:#}", repo_path.as_unix_str()));
+                            continue;
+                        }
+                    };
+
+                    let change = match (current_index_text.as_ref(), current_head_text.as_ref()) {
+                        (Some(current_index), Some(current_head)) => {
+                            let index_changed = index_text.as_deref() != current_index.as_deref();
+                            let head_changed = head_text.as_deref() != current_head.as_deref();
+                            if index_changed && head_changed {
+                                if index_text == head_text {
+                                    Some(DiffBasesChange::SetBoth(head_text))
+                                } else {
+                                    Some(DiffBasesChange::SetEach {
+                                        index: index_text,
+                                        head: head_text,
+                                    })
+                                }
+                            } else if index_changed {
+                                Some(DiffBasesChange::SetIndex(index_text))
+                            } else if head_changed {
+                                Some(DiffBasesChange::SetHead(head_text))
+                            } else {
+                                None
+                            }
+                        }
+                        (Some(current_index), None) => {
+                            let index_changed = index_text.as_deref() != current_index.as_deref();
+                            index_changed.then_some(DiffBasesChange::SetIndex(index_text))
+                        }
+                        (None, Some(current_head)) => {
+                            let head_changed = head_text.as_deref() != current_head.as_deref();
+                            head_changed.then_some(DiffBasesChange::SetHead(head_text))
+                        }
+                        (None, None) => None,
+                    };
+
+                    changes.push((buffer.clone(), repo_path.clone(), change))
+                }
+                (changes, errors)
+            })
+            .await;
+
+        let recomputations = git_store.update(cx, |git_store, cx| {
+            let mut recomputations = Vec::new();
+            for (buffer, repo_path, diff_bases_change) in buffer_diff_base_changes {
+                if git_store.repository_and_path_for_buffer_id(buffer.read(cx).remote_id(), cx)
+                    != Some((this.clone(), repo_path))
+                {
+                    continue;
+                }
+                let buffer_snapshot = buffer.read(cx).text_snapshot();
+                let buffer_id = buffer_snapshot.remote_id();
+                let Some(diff_state) = git_store.diffs.get(&buffer_id) else {
+                    continue;
+                };
+
+                let downstream_client = git_store.downstream_client();
+                diff_state.update(cx, |diff_state, cx| {
+                    use proto::update_diff_bases::Mode;
+
+                    if let Some((client, project_id)) = downstream_client {
+                        let (staged_text, committed_text, mode) = match diff_bases_change.clone() {
+                            Some(DiffBasesChange::SetIndex(index)) => {
+                                (index, None, Mode::IndexOnly)
+                            }
+                            Some(DiffBasesChange::SetHead(head)) => (None, head, Mode::HeadOnly),
+                            Some(DiffBasesChange::SetEach { index, head }) => {
+                                (index, head, Mode::IndexAndHead)
+                            }
+                            Some(DiffBasesChange::SetBoth(text)) => {
+                                (None, text, Mode::IndexMatchesHead)
+                            }
+                            None => (None, None, Mode::Unchanged),
+                        };
+                        client
+                            .send(proto::UpdateDiffBases {
+                                project_id: project_id.to_proto(),
+                                buffer_id: buffer_id.to_proto(),
+                                staged_text,
+                                committed_text,
+                                mode: mode as i32,
+                            })
+                            .log_err();
+                    }
+
+                    diff_state.diff_bases_changed(buffer_snapshot, diff_bases_change, cx);
+                    if wait_for_diffs && let Some(completion) = diff_state.wait_for_recalculation()
+                    {
+                        recomputations.push(completion);
+                    }
+                });
+            }
+            recomputations
+        })?;
+        futures::future::join_all(recomputations).await;
+        anyhow::ensure!(errors.is_empty(), "diff bases: {}", errors.join("; "));
+        Ok(())
     }
 
     pub fn send_job<F, Fut, R>(
@@ -10325,32 +10455,131 @@ impl Repository {
         updates_tx: Option<mpsc::UnboundedSender<DownstreamUpdate>>,
         cx: &mut Context<Self>,
     ) {
-        let this = cx.weak_entity();
-        let _ = self.send_keyed_job(
-            "schedule_scan",
-            Some(GitJobKey::ReloadGitState),
-            None,
-            |state, mut cx| async move {
-                log::debug!("run scheduled git status scan");
+        drop(self.queue_scan(updates_tx, false, cx));
+    }
 
-                let Some(this) = this.upgrade() else {
-                    return Ok(());
-                };
-                let RepositoryState::Local(LocalRepositoryState { backend, .. }) = state else {
-                    bail!("not a local repository")
-                };
-                let snapshot = compute_snapshot(this.clone(), backend.clone(), &mut cx).await;
-                this.update(&mut cx, |this, cx| {
-                    this.clear_pending_ops(cx);
-                });
-                if let Some(updates_tx) = updates_tx {
-                    updates_tx
-                        .unbounded_send(DownstreamUpdate::UpdateRepository(snapshot))
-                        .ok();
-                }
-                Ok(())
-            },
+    pub fn refresh_statuses(&mut self, cx: &mut Context<Self>) -> Task<Result<()>> {
+        self.refresh_git_state(false, cx)
+    }
+
+    fn refresh_git_state(
+        &mut self,
+        reload_diffs: bool,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<()>> {
+        let Some(git_store) = self.git_store() else {
+            return Task::ready(Err(anyhow!("repository is no longer open")));
+        };
+        let GitStoreState::Local { downstream, .. } = &git_store.read(cx).state else {
+            return Task::ready(Err(anyhow!(
+                "manual Git refresh is available in local projects"
+            )));
+        };
+        let result = self.queue_scan(
+            downstream
+                .as_ref()
+                .map(|downstream| downstream.updates_tx.clone()),
+            reload_diffs,
+            cx,
         );
+        let state = self.repository_state.clone();
+        cx.background_spawn(async move {
+            match result.await {
+                Ok(result) => result.map_err(|error| anyhow!("{error}")),
+                Err(_) => match state.await {
+                    Ok(_) => Err(anyhow!("Git status scan was canceled")),
+                    Err(error) => Err(anyhow!("{error}")),
+                },
+            }
+        })
+    }
+
+    fn queue_scan(
+        &mut self,
+        updates_tx: Option<mpsc::UnboundedSender<DownstreamUpdate>>,
+        reload_diffs: bool,
+        cx: &Context<Self>,
+    ) -> Shared<oneshot::Receiver<Result<(), String>>> {
+        if !self.job_sender.is_closed()
+            && let Some(pending) = &mut self.pending_scan
+        {
+            pending.reload_diffs |= reload_diffs;
+            if updates_tx.is_some() {
+                pending.updates_tx = updates_tx;
+            }
+            log::debug!(
+                "coalescing Git status scan for {:?}",
+                self.snapshot.work_directory_abs_path
+            );
+            return pending.result.clone();
+        }
+
+        let repository = cx.weak_entity();
+        let result = self
+            .send_keyed_job(
+                "schedule_scan",
+                Some(GitJobKey::ReloadGitState),
+                None,
+                |state, mut cx| async move {
+                    let result = async {
+                        let pending = repository
+                            .update(&mut cx, |repository, _| repository.pending_scan.take())?
+                            .context("Git status scan no longer pending")?;
+                        let RepositoryState::Local(LocalRepositoryState { backend, .. }) = state
+                        else {
+                            bail!("not a local repository");
+                        };
+                        let repository = repository.upgrade().context("repository closed")?;
+                        let path = repository.read_with(&cx, |repository, _| {
+                            repository.work_directory_abs_path.clone()
+                        });
+                        let started = Instant::now();
+                        log::debug!(
+                            "scanning Git status for {path:?}, reload diffs: {}",
+                            pending.reload_diffs
+                        );
+                        let (snapshot, warnings) = compute_snapshot(
+                            repository.clone(),
+                            backend.clone(),
+                            pending.reload_diffs,
+                            &mut cx,
+                        )
+                        .await?;
+                        repository
+                            .update(&mut cx, |repository, cx| repository.clear_pending_ops(cx));
+                        if let Some(updates_tx) = pending.updates_tx {
+                            updates_tx
+                                .unbounded_send(DownstreamUpdate::UpdateRepository(snapshot))
+                                .ok();
+                        }
+                        let diff_result = if pending.reload_diffs {
+                            Self::refresh_buffer_diff_bases(repository, backend, true, &mut cx)
+                                .await
+                        } else {
+                            Ok(())
+                        };
+                        log::debug!(
+                            "Git status scan for {path:?} completed in {:?}",
+                            started.elapsed()
+                        );
+                        diff_result?;
+                        anyhow::ensure!(warnings.is_empty(), "{}", warnings.join("\n"));
+                        Ok(())
+                    }
+                    .await;
+                    result.map_err(|error| {
+                        log::error!("Git status scan failed: {error:#}");
+                        format!("{error:#}")
+                    })
+                },
+            )
+            .shared();
+        self.pending_scan = Some(PendingRepositoryScan {
+            result: result.clone(),
+            reload_diffs,
+            updates_tx,
+        });
+        result
     }
 
     fn spawn_local_git_worker(
@@ -13859,8 +14088,9 @@ mod tests {
 async fn compute_snapshot(
     this: Entity<Repository>,
     backend: Arc<dyn GitRepository>,
+    reload_diffs: bool,
     cx: &mut AsyncApp,
-) -> RepositorySnapshot {
+) -> Result<(RepositorySnapshot, Vec<String>)> {
     log::debug!("starting compute snapshot");
 
     let (id, work_directory_abs_path, prev_snapshot) = this.update(cx, |this, _| {
@@ -13874,7 +14104,7 @@ async fn compute_snapshot(
 
     let branches_future = {
         let backend = backend.clone();
-        async move { backend.branches().await.log_err().unwrap_or_default() }
+        async move { backend.branches().await.context("reading Git branches") }
     };
     let head_commit_future = {
         let backend = backend.clone();
@@ -13882,7 +14112,12 @@ async fn compute_snapshot(
     };
     let worktrees_future = {
         let backend = backend.clone();
-        async move { backend.worktrees().await.log_err().unwrap_or_default() }
+        async move {
+            backend
+                .worktrees()
+                .await
+                .context("reading linked Git worktrees")
+        }
     };
     let (branches, head_commit, all_worktrees) =
         futures::future::join3(branches_future, head_commit_future, worktrees_future).await;
@@ -13892,11 +14127,11 @@ async fn compute_snapshot(
         branches,
         error: branch_list_error,
         remote_default_branch,
-    } = branches;
+    } = branches?;
     let branch = branches.iter().find(|branch| branch.is_head).cloned();
     let branch_list: Arc<[Branch]> = branches.into();
 
-    let linked_worktrees: Arc<[GitWorktree]> = all_worktrees
+    let linked_worktrees: Arc<[GitWorktree]> = all_worktrees?
         .into_iter()
         .filter(|wt| wt.path != *work_directory_abs_path)
         .collect();
@@ -13952,8 +14187,7 @@ async fn compute_snapshot(
                     &RelPath::new(".".as_ref(), PathStyle::local()).unwrap(),
                 )])
                 .await
-                .log_err()
-                .unwrap_or_default()
+                .context("reading Git status")
         }
     };
     let diff_stats_future = {
@@ -13978,15 +14212,25 @@ async fn compute_snapshot(
     };
     let stash_entries_future = {
         let backend = backend.clone();
-        async move { backend.stash_entries().await.log_err().unwrap_or_default() }
+        async move { backend.stash_entries().await.context("reading Git stashes") }
     };
 
     let (statuses, diff_stats, stash_entries) =
         futures::future::join3(statuses_future, diff_stats_future, stash_entries_future).await;
+    let statuses = statuses?;
+    let mut warnings = Vec::new();
+    let stash_entries = stash_entries.unwrap_or_else(|error| {
+        warnings.push(format!("{error:#}"));
+        snapshot.stash_entries.clone()
+    });
     let (diff_stats, staged_diff_stats, unstaged_diff_stats) = diff_stats;
-    let diff_stats = diff_stats.log_err().unwrap_or_default();
-    let staged_diff_stats = staged_diff_stats.log_err().unwrap_or_default();
-    let unstaged_diff_stats = unstaged_diff_stats.log_err().unwrap_or_default();
+    let [diff_stats, staged_diff_stats, unstaged_diff_stats] =
+        [diff_stats, staged_diff_stats, unstaged_diff_stats].map(|result| {
+            result.unwrap_or_else(|error| {
+                warnings.push(format!("reading Git diff statistics: {error:#}"));
+                status::GitDiffStat::default()
+            })
+        });
     log::debug!("fetched statuses, diff stats, stash entries");
 
     let diff_stat_map: HashMap<&RepoPath, DiffStat> =
@@ -14030,8 +14274,8 @@ async fn compute_snapshot(
         .await;
     log::debug!("new merge details: {merge_details:?}");
 
-    this.update(cx, |this, cx| {
-        if conflicts_changed || statuses_by_path != this.snapshot.statuses_by_path {
+    let snapshot = this.update(cx, |this, cx| {
+        if reload_diffs || conflicts_changed || statuses_by_path != this.snapshot.statuses_by_path {
             cx.emit(RepositoryEvent::StatusesChanged);
         }
         if stash_entries != this.snapshot.stash_entries {
@@ -14044,7 +14288,8 @@ async fn compute_snapshot(
         this.snapshot.stash_entries = stash_entries;
 
         this.snapshot.clone()
-    })
+    });
+    Ok((snapshot, warnings))
 }
 
 fn status_from_proto(

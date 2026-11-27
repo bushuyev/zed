@@ -2141,7 +2141,11 @@ mod repository_activation_tests {
         sync::Arc,
     };
 
-    use fs::{FakeFs, Fs, RemoveOptions};
+    use fs::{FakeFs, Fs, RemoveOptions, RenameOptions};
+    use git::{
+        repository::repo_path,
+        status::{FileStatus, StatusCode, TrackedStatus, UnmergedStatus, UnmergedStatusCode},
+    };
     use gpui::{BorrowAppContext, Entity, TestAppContext};
     use project::git_store::GitStoreEvent;
     use serde_json::json;
@@ -2152,6 +2156,502 @@ mod repository_activation_tests {
     };
 
     use crate::{Project, ProjectPath};
+
+    #[gpui::test]
+    async fn test_manual_git_status_refresh_without_watch_events(cx: &mut TestAppContext) {
+        init_test(cx);
+        let (fs, project) = build_project(
+            cx,
+            json!({ ".git": {}, "modified": "before", "deleted": "tracked", "old": "rename" }),
+        )
+        .await;
+        let marker = Path::new(path!("/root/.git"));
+        fs.set_head_and_index_for_repo(
+            marker,
+            &[
+                ("modified", "before".into()),
+                ("deleted", "tracked".into()),
+                ("old", "rename".into()),
+            ],
+        );
+        fs.set_branch_name(marker, Some("main"));
+        cx.executor().run_until_parked();
+        let repository = project.read_with(cx, |project, cx| {
+            project.active_repository(cx).expect("repository")
+        });
+        assert_eq!(repository.read_with(cx, |repo, _| repo.status().count()), 0);
+
+        fs.pause_events();
+        fs.save(
+            Path::new(path!("/root/modified")),
+            &"after".into(),
+            text::LineEnding::Unix,
+        )
+        .await
+        .unwrap();
+        fs.save(
+            Path::new(path!("/root/untracked")),
+            &"new".into(),
+            text::LineEnding::Unix,
+        )
+        .await
+        .unwrap();
+        fs.remove_file(Path::new(path!("/root/deleted")), RemoveOptions::default())
+            .await
+            .unwrap();
+        fs.rename(
+            Path::new(path!("/root/old")),
+            Path::new(path!("/root/new")),
+            RenameOptions::default(),
+        )
+        .await
+        .unwrap();
+        fs.set_branch_name(marker, Some("other"));
+        cx.executor().run_until_parked();
+        assert_eq!(repository.read_with(cx, |repo, _| repo.status().count()), 0);
+        assert!(fs.buffered_event_count() > 0);
+
+        repository
+            .update(cx, |repo, cx| repo.refresh_statuses(cx))
+            .await
+            .unwrap();
+        repository.read_with(cx, |repo, _| {
+            let status = |path| {
+                repo.status_for_path(&repo_path(path))
+                    .map(|entry| entry.status)
+            };
+            assert_eq!(
+                status("modified"),
+                Some(
+                    TrackedStatus {
+                        index_status: StatusCode::Unmodified,
+                        worktree_status: StatusCode::Modified
+                    }
+                    .into()
+                )
+            );
+            assert_eq!(
+                status("deleted"),
+                Some(
+                    TrackedStatus {
+                        index_status: StatusCode::Unmodified,
+                        worktree_status: StatusCode::Deleted
+                    }
+                    .into()
+                )
+            );
+            assert_eq!(status("untracked"), Some(FileStatus::Untracked));
+            assert_eq!(status("new"), Some(FileStatus::Untracked));
+            assert_eq!(
+                repo.branch.as_ref().map(|branch| branch.name()),
+                Some("other")
+            );
+        });
+        project.read_with(cx, |project, cx| {
+            let worktree = project.worktrees(cx).next().unwrap();
+            assert!(
+                worktree
+                    .read(cx)
+                    .entry_for_path(rel_path("untracked"))
+                    .is_none()
+            );
+        });
+
+        for (index_text, head_text, expected) in [
+            (
+                "after",
+                "before",
+                Some(
+                    TrackedStatus {
+                        index_status: StatusCode::Modified,
+                        worktree_status: StatusCode::Unmodified,
+                    }
+                    .into(),
+                ),
+            ),
+            (
+                "before",
+                "before",
+                Some(
+                    TrackedStatus {
+                        index_status: StatusCode::Unmodified,
+                        worktree_status: StatusCode::Modified,
+                    }
+                    .into(),
+                ),
+            ),
+            ("after", "after", None),
+        ] {
+            fs.set_head_and_index_for_repo(
+                marker,
+                &[
+                    ("modified", head_text.into()),
+                    ("deleted", "tracked".into()),
+                    ("old", "rename".into()),
+                ],
+            );
+            fs.set_index_for_repo(
+                marker,
+                &[
+                    ("modified", index_text.into()),
+                    ("deleted", "tracked".into()),
+                    ("old", "rename".into()),
+                ],
+            );
+            repository
+                .update(cx, |repo, cx| repo.refresh_statuses(cx))
+                .await
+                .unwrap();
+            assert_eq!(
+                repository.read_with(cx, |repo, _| repo
+                    .status_for_path(&repo_path("modified"))
+                    .map(|entry| entry.status)),
+                expected
+            );
+        }
+
+        fs.set_branch_name(marker, None::<String>);
+        fs.set_unmerged_paths_for_repo(
+            marker,
+            &[(
+                repo_path("modified"),
+                UnmergedStatus {
+                    first_head: UnmergedStatusCode::Updated,
+                    second_head: UnmergedStatusCode::Updated,
+                },
+            )],
+        );
+        repository
+            .update(cx, |repo, cx| repo.refresh_statuses(cx))
+            .await
+            .unwrap();
+        repository.read_with(cx, |repo, _| {
+            assert!(repo.branch.is_none());
+            assert!(
+                repo.status_for_path(&repo_path("modified"))
+                    .unwrap()
+                    .status
+                    .is_conflicted()
+            );
+        });
+    }
+
+    #[gpui::test]
+    async fn test_force_git_reload_reconciles_worktree_and_diff_bases_without_events(
+        cx: &mut TestAppContext,
+    ) {
+        init_test(cx);
+        let (fs, project) = build_project(
+            cx,
+            json!({
+                ".git": {}, "tracked": "on disk\n", "old": { ".git": {} }, "nested": {},
+            }),
+        )
+        .await;
+        let marker = Path::new(path!("/root/.git"));
+        fs.set_head_and_index_for_repo(marker, &[("tracked", "original\n".into())]);
+        cx.executor().run_until_parked();
+
+        let buffer = project
+            .update(cx, |project, cx| {
+                project.open_local_buffer(Path::new(path!("/root/tracked")), cx)
+            })
+            .await
+            .unwrap();
+        let uncommitted = project
+            .update(cx, |project, cx| {
+                project.open_uncommitted_diff(buffer.clone(), cx)
+            })
+            .await
+            .unwrap();
+        let unstaged = project
+            .update(cx, |project, cx| {
+                project.open_unstaged_diff(buffer.clone(), cx)
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            uncommitted.read_with(cx, |diff, cx| diff.base_text(cx).text()),
+            "original\n"
+        );
+        assert_eq!(
+            unstaged.read_with(cx, |diff, cx| diff.base_text(cx).text()),
+            "original\n"
+        );
+        buffer.update(cx, |buffer, cx| {
+            buffer.edit([(0..0, "unsaved\n")], None, cx);
+        });
+        let repo_before = project.read_with(cx, |project, cx| {
+            project
+                .repositories(cx)
+                .values()
+                .find(|repo| {
+                    repo.read(cx).work_directory_abs_path.as_ref() == Path::new(path!("/root"))
+                })
+                .unwrap()
+                .clone()
+        });
+        assert_repositories(&project, cx, &[path!("/root"), path!("/root/old")], &[]);
+
+        fs.pause_events();
+        fs.set_head_and_index_for_repo(marker, &[("tracked", "on disk\n".into())]);
+        fs.remove_dir(
+            Path::new(path!("/root/old/.git")),
+            RemoveOptions {
+                recursive: true,
+                ignore_if_not_exists: false,
+            },
+        )
+        .await
+        .unwrap();
+        fs.create_dir(Path::new(path!("/root/nested/.git")))
+            .await
+            .unwrap();
+        fs.save(
+            Path::new(path!("/root/nested/new")),
+            &"nested".into(),
+            text::LineEnding::Unix,
+        )
+        .await
+        .unwrap();
+        cx.executor().run_until_parked();
+        assert_repositories(&project, cx, &[path!("/root"), path!("/root/old")], &[]);
+        assert!(repo_before.read_with(cx, |repo, _| {
+            repo.status_for_path(&repo_path("tracked")).is_some()
+        }));
+        assert_eq!(
+            uncommitted.read_with(cx, |diff, cx| diff.base_text(cx).text()),
+            "original\n"
+        );
+        let git_store = project.read_with(cx, |project, _| project.git_store().clone());
+        git_store
+            .update(cx, |git_store, cx| git_store.force_reload(cx))
+            .await
+            .unwrap();
+
+        assert_repositories(&project, cx, &[path!("/root"), path!("/root/nested")], &[]);
+        assert_eq!(
+            git_store.read_with(cx, |store, cx| store
+                .repositories()
+                .get(&repo_before.read(cx).id)
+                .cloned()),
+            Some(repo_before.clone())
+        );
+        assert!(repo_before.read_with(cx, |repo, _| {
+            repo.status_for_path(&repo_path("tracked")).is_none()
+        }));
+        project.read_with(cx, |project, cx| {
+            let worktree = project.worktrees(cx).next().unwrap();
+            assert!(
+                worktree
+                    .read(cx)
+                    .entry_for_path(rel_path("nested/new"))
+                    .is_some()
+            );
+        });
+        assert_eq!(
+            uncommitted.read_with(cx, |diff, cx| diff.base_text(cx).text()),
+            "on disk\n"
+        );
+        assert_eq!(
+            unstaged.read_with(cx, |diff, cx| diff.base_text(cx).text()),
+            "on disk\n"
+        );
+        buffer.update(cx, |buffer, cx| {
+            assert!(buffer.is_dirty());
+            assert_eq!(buffer.text(), "unsaved\non disk\n");
+            assert!(buffer.undo(cx).is_some());
+            assert_eq!(buffer.text(), "on disk\n");
+        });
+        assert!(fs.buffered_event_count() > 0);
+    }
+
+    #[gpui::test]
+    async fn test_manual_git_refreshes_coalesce_and_wait_for_repository_worker(
+        cx: &mut TestAppContext,
+    ) {
+        init_test(cx);
+        let (fs, project) = build_project(cx, json!({ ".git": {}, "tracked": "before" })).await;
+        let marker = Path::new(path!("/root/.git"));
+        fs.set_head_and_index_for_repo(marker, &[("tracked", "before".into())]);
+        cx.executor().run_until_parked();
+        let repository =
+            project.read_with(cx, |project, cx| project.active_repository(cx).unwrap());
+        let initial_scan_id = repository.read_with(cx, |repo, _| repo.scan_id);
+        fs.pause_events();
+        let (release, gate) = futures::channel::oneshot::channel::<()>();
+        let (entered, waiting) = futures::channel::oneshot::channel();
+        let blocked = repository.update(cx, |repo, _| {
+            repo.send_job("test gate", None, move |_, _| async move {
+                entered.send(()).ok();
+                gate.await
+            })
+        });
+        waiting.await.unwrap();
+        let refreshes = repository.update(cx, |repo, cx| {
+            (0..32)
+                .map(|_| repo.refresh_statuses(cx))
+                .collect::<Vec<_>>()
+        });
+        let git_store = project.read_with(cx, |project, _| project.git_store().clone());
+        let mut reload = git_store.update(cx, |git_store, cx| git_store.force_reload(cx));
+        assert!(futures::poll!(&mut reload).is_pending());
+        fs.save(
+            Path::new(path!("/root/tracked")),
+            &"after".into(),
+            text::LineEnding::Unix,
+        )
+        .await
+        .unwrap();
+        release.send(()).unwrap();
+        blocked.await.unwrap().unwrap();
+        for refresh in refreshes {
+            refresh.await.unwrap();
+        }
+        reload.await.unwrap();
+        repository.read_with(cx, |repo, _| {
+            assert!(repo.status_for_path(&repo_path("tracked")).is_some());
+            assert!(repo.scan_id <= initial_scan_id + 4);
+        });
+    }
+
+    #[gpui::test]
+    async fn test_force_git_reload_with_real_gitfiles_and_invalid_markers(cx: &mut TestAppContext) {
+        init_test(cx);
+        cx.executor().allow_parking();
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().canonicalize().unwrap();
+        let primary = root.join("primary");
+        let linked = root.join("linked");
+        let invalid = root.join("invalid");
+        std::fs::create_dir(&primary).unwrap();
+        std::fs::create_dir_all(invalid.join(".git")).unwrap();
+        fn git(directory: &Path, args: &[&str]) -> String {
+            let output = std::process::Command::new("git")
+                .current_dir(directory)
+                .args([
+                    "-c",
+                    "user.name=Zed Test",
+                    "-c",
+                    "user.email=zed@example.test",
+                ])
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{args:?}: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            String::from_utf8(output.stdout).unwrap()
+        }
+        git(&primary, &["init", "-b", "main"]);
+        std::fs::write(primary.join("old.txt"), "before\n").unwrap();
+        git(&primary, &["add", "old.txt"]);
+        git(&primary, &["commit", "-m", "initial"]);
+        let project =
+            Project::test(fs::RealFs::new(None, cx.executor()), [root.as_path()], cx).await;
+        let store = project.read_with(cx, |project, _| project.git_store().clone());
+
+        git(
+            &primary,
+            &["worktree", "add", "--detach", "../linked", "HEAD"],
+        );
+        git(&linked, &["mv", "old.txt", "new.txt"]);
+        let reference = git(
+            &linked,
+            &[
+                "status",
+                "--porcelain=v2",
+                "--untracked-files=all",
+                "--branch",
+            ],
+        );
+        assert!(reference.contains("# branch.head (detached)"));
+        assert!(reference.lines().any(|line| line.starts_with("2 R.")));
+        store
+            .update(cx, |store, cx| store.force_reload(cx))
+            .await
+            .unwrap();
+        let (primary_repo, linked_repo) = store.read_with(cx, |store, cx| {
+            let find = |path: &Path| {
+                store
+                    .repositories()
+                    .values()
+                    .find(|repo| repo.read(cx).work_directory_abs_path.as_ref() == path)
+                    .cloned()
+            };
+            assert!(find(&invalid).is_none());
+            (find(&primary).unwrap(), find(&linked).unwrap())
+        });
+        linked_repo.read_with(cx, |repo, _| {
+            assert!(
+                repo.branch
+                    .as_ref()
+                    .is_none_or(|branch| branch.name() == "HEAD")
+            );
+            assert!(repo.head_commit.is_some());
+            assert_eq!(
+                repo.status_for_path(&repo_path("new.txt")).unwrap().status,
+                TrackedStatus {
+                    index_status: StatusCode::Added,
+                    worktree_status: StatusCode::Unmodified,
+                }
+                .into()
+            );
+            assert_eq!(
+                repo.status_for_path(&repo_path("old.txt")).unwrap().status,
+                TrackedStatus {
+                    index_status: StatusCode::Deleted,
+                    worktree_status: StatusCode::Unmodified,
+                }
+                .into()
+            );
+        });
+
+        let index = primary.join(".git/index");
+        let index_contents = std::fs::read(&index).unwrap();
+        std::fs::write(&index, "corrupt index").unwrap();
+        std::fs::write(linked.join("untracked.txt"), "untracked\n").unwrap();
+        let failed_reload = store
+            .update(cx, |store, cx| store.force_reload(cx))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            failed_reload.contains(&primary.display().to_string()),
+            "{failed_reload}"
+        );
+        linked_repo.read_with(cx, |repo, _| {
+            assert_eq!(
+                repo.status_for_path(&repo_path("untracked.txt"))
+                    .unwrap()
+                    .status,
+                FileStatus::Untracked
+            );
+        });
+        std::fs::write(index, index_contents).unwrap();
+
+        std::fs::write(linked.join(".git"), "not a gitfile\n").unwrap();
+        store
+            .update(cx, |store, cx| store.force_reload(cx))
+            .await
+            .unwrap();
+        store.read_with(cx, |store, _| {
+            assert!(
+                store
+                    .repositories()
+                    .values()
+                    .any(|repo| *repo == primary_repo)
+            );
+            assert!(
+                !store
+                    .repositories()
+                    .values()
+                    .any(|repo| *repo == linked_repo)
+            );
+        });
+    }
 
     #[gpui::test]
     async fn test_deep_repositories_park_in_unmanaged_root(cx: &mut TestAppContext) {
