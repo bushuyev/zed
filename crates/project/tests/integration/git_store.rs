@@ -2520,14 +2520,17 @@ mod repository_activation_tests {
         init_test(cx);
         cx.executor().allow_parking();
         let directory = tempfile::tempdir().unwrap();
-        let root = directory.path().canonicalize().unwrap();
+        let canonical_root = directory.path().canonicalize().unwrap();
+        let root = util::paths::SanitizedPath::new(&canonical_root)
+            .as_path()
+            .to_path_buf();
         let primary = root.join("primary");
         let linked = root.join("linked");
         let invalid = root.join("invalid");
         std::fs::create_dir(&primary).unwrap();
         std::fs::create_dir_all(invalid.join(".git")).unwrap();
-        fn git(directory: &Path, args: &[&str]) -> String {
-            let output = std::process::Command::new("git")
+        async fn git(directory: &Path, args: &[&str]) -> String {
+            let output = smol::process::Command::new("git")
                 .current_dir(directory)
                 .args([
                     "-c",
@@ -2537,6 +2540,7 @@ mod repository_activation_tests {
                 ])
                 .args(args)
                 .output()
+                .await
                 .unwrap();
             assert!(
                 output.status.success(),
@@ -2545,10 +2549,10 @@ mod repository_activation_tests {
             );
             String::from_utf8(output.stdout).unwrap()
         }
-        git(&primary, &["init", "-b", "main"]);
+        git(&primary, &["init", "-b", "main"]).await;
         std::fs::write(primary.join("old.txt"), "before\n").unwrap();
-        git(&primary, &["add", "old.txt"]);
-        git(&primary, &["commit", "-m", "initial"]);
+        git(&primary, &["add", "old.txt"]).await;
+        git(&primary, &["commit", "-m", "initial"]).await;
         let project =
             Project::test(fs::RealFs::new(None, cx.executor()), [root.as_path()], cx).await;
         let store = project.read_with(cx, |project, _| project.git_store().clone());
@@ -2556,8 +2560,9 @@ mod repository_activation_tests {
         git(
             &primary,
             &["worktree", "add", "--detach", "../linked", "HEAD"],
-        );
-        git(&linked, &["mv", "old.txt", "new.txt"]);
+        )
+        .await;
+        git(&linked, &["mv", "old.txt", "new.txt"]).await;
         let reference = git(
             &linked,
             &[
@@ -2566,7 +2571,8 @@ mod repository_activation_tests {
                 "--untracked-files=all",
                 "--branch",
             ],
-        );
+        )
+        .await;
         assert!(reference.contains("# branch.head (detached)"));
         assert!(reference.lines().any(|line| line.starts_with("2 R.")));
         store
