@@ -7267,6 +7267,10 @@ impl GitPanel {
         )
     }
 
+    pub(crate) fn selected_repository(&self) -> Option<&Entity<Repository>> {
+        self.active_repository.as_ref()
+    }
+
     fn render_changes_header(
         &self,
         _window: &mut Window,
@@ -7350,6 +7354,18 @@ impl GitPanel {
                     h_flex()
                         .gap_1()
                         .child(self.render_view_options_menu("view_options_menu"))
+                        .child(
+                            IconButton::new("refresh-git-status", IconName::RotateCw)
+                                .icon_size(IconSize::Small)
+                                .disabled(!self.project.read(cx).git_store().read(cx).is_local())
+                                .tooltip(Tooltip::text("Refresh Git Status"))
+                                .on_click(|_, window, cx| {
+                                    window.dispatch_action(
+                                        Box::new(zed_actions::git::RefreshStatus),
+                                        cx,
+                                    );
+                                }),
+                        )
                         .when(!is_branch_mode, |this| {
                             this.child(self.render_git_changes_actions_button(cx))
                         }),

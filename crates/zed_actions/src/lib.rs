@@ -357,6 +357,10 @@ pub mod git {
             Switch,
             /// Selects a different repository.
             SelectRepo,
+            /// Refreshes Git status for the active local repository.
+            RefreshStatus,
+            /// Rescans the local project and reloads Git status and diff bases.
+            ForceReload,
             /// Create a git remote.
             CreateRemote,
             /// Opens the git branch selector.

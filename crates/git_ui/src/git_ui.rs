@@ -158,6 +158,9 @@ pub fn init(cx: &mut App) {
             },
         );
 
+        workspace.register_action(refresh_git_status);
+        workspace.register_action(force_reload_git);
+
         let project = workspace.project().read(cx);
         if project.is_read_only(cx) {
             return;
@@ -347,6 +350,97 @@ pub fn init(cx: &mut App) {
                 };
             },
         );
+    })
+    .detach();
+}
+
+fn refresh_git_status(
+    workspace: &mut Workspace,
+    _: &zed_actions::git::RefreshStatus,
+    _: &mut Window,
+    cx: &mut Context<Workspace>,
+) {
+    let project = workspace.project().read(cx);
+    let notification = NotificationId::unique::<zed_actions::git::RefreshStatus>();
+    if !project.git_store().read(cx).is_local() {
+        workspace.show_toast(
+            Toast::new(
+                notification,
+                "Git status refresh is available in local projects",
+            )
+            .autohide(),
+            cx,
+        );
+        return;
+    }
+    let repository = workspace
+        .panel::<GitPanel>(cx)
+        .and_then(|panel| panel.read(cx).selected_repository().cloned())
+        .or_else(|| project.active_repository(cx));
+    let Some(repository) = repository else {
+        return;
+    };
+    let refresh = repository.update(cx, Repository::refresh_statuses);
+    cx.spawn(async move |workspace, cx| {
+        if let Err(error) = refresh.await {
+            log::error!("failed to refresh Git status: {error:#}");
+            workspace
+                .update(cx, |workspace, cx| {
+                    workspace.show_toast(
+                        Toast::new(
+                            notification,
+                            format!("Could not refresh Git status\n{error:#}"),
+                        ),
+                        cx,
+                    );
+                })
+                .ok();
+        }
+    })
+    .detach();
+}
+
+fn force_reload_git(
+    workspace: &mut Workspace,
+    _: &zed_actions::git::ForceReload,
+    _: &mut Window,
+    cx: &mut Context<Workspace>,
+) {
+    struct ReloadProgress;
+    let progress = NotificationId::unique::<ReloadProgress>();
+    let completed = NotificationId::unique::<zed_actions::git::ForceReload>();
+    let git_store = workspace.project().read(cx).git_store().clone();
+    if !git_store.read(cx).is_local() {
+        workspace.show_toast(
+            Toast::new(completed, "Git force reload is available in local projects").autohide(),
+            cx,
+        );
+        return;
+    }
+    workspace.dismiss_toast(&completed, cx);
+    workspace.show_toast(Toast::new(progress.clone(), "Reloading Git state…"), cx);
+    let reload = git_store.update(cx, project::git_store::GitStore::force_reload);
+    let git_store = git_store.downgrade();
+    cx.spawn(async move |workspace, cx| {
+        let message = match reload.await {
+            Ok(()) => Toast::new(completed, "Git state reloaded").autohide(),
+            Err(error) => {
+                log::error!("Git force reload failed: {error:#}");
+                Toast::new(completed, format!("Git state reload failed\n{error:#}"))
+            }
+        };
+        workspace
+            .update(cx, |workspace, cx| {
+                if git_store
+                    .upgrade()
+                    .is_some_and(|store| store.read(cx).is_force_reloading())
+                {
+                    return;
+                }
+                workspace.dismiss_toast(&progress, cx);
+                workspace.show_toast(message, cx);
+            })
+            .ok();
     })
     .detach();
 }

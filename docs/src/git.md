@@ -5,7 +5,7 @@ title: Zed Editor Git integration documentation
 
 # Git
 
-Zed has built-in Git support that lets you manage version control without leaving the editor. The Git Panel shows your working tree state, staging area, and branch information. Changes you make on the command line are reflected immediately in Zed.
+Zed has built-in Git support that lets you manage version control without leaving the editor. The Git Panel shows your working tree state, staging area, and branch information.
 
 For operations that Zed doesn't support natively, you can use the integrated terminal.
 
@@ -30,7 +30,29 @@ You can open the Git Panel using {#action git_panel::ToggleFocus}, or by clickin
 
 In the panel you can see the state of your project at a glance: which repository and branch are active, what files have changed and the current staging state of each file.
 
-Zed monitors your repository so that changes you make on the command line are instantly reflected.
+Zed watches for changes in the working tree and Git metadata so it can update automatically.
+
+### Refreshing Git state
+
+If the Git Panel shows stale information, click **Refresh Git Status** in the Changes header or run {#action git::RefreshStatus} from the command palette. This scans the repository selected in the panel, or the active repository when the panel has no selection. It works with the panel closed.
+
+If files, repositories, or editor change indicators are still out of date, run {#action git::ForceReload}. Zed rescans the project's local folders, reconciles discovered repositories, and refreshes Git status and the HEAD and index versions used by open diffs and gutter indicators. Worktree exclusions and lazy directory scanning still apply. Force Reload can take longer in large projects and reports when it finishes.
+
+Both commands work in local projects, including the host of a shared local project. SSH projects and collaboration guests currently require the refresh to be run by the host. The commands use local Git refs and leave your working files, staged changes, and unsaved edits intact. Git status describes files on disk, so a dirty editor may still show gutter changes when Git reports a clean working tree.
+
+To bind both commands in your `keymap.json`, add a Workspace binding. The same bindings work with Vim mode enabled.
+
+```json
+[
+  {
+    "context": "Workspace",
+    "bindings": {
+      "ctrl-alt-g r": "git::RefreshStatus",
+      "ctrl-alt-g shift-r": "git::ForceReload"
+    }
+  }
+]
+```
 
 ### Configuration
 
