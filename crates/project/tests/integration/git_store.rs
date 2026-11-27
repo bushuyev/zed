@@ -2459,9 +2459,26 @@ mod repository_activation_tests {
         );
         buffer.update(cx, |buffer, cx| {
             assert!(buffer.is_dirty());
+            assert!(!buffer.has_conflict());
             assert_eq!(buffer.text(), "unsaved\non disk\n");
             assert!(buffer.undo(cx).is_some());
             assert_eq!(buffer.text(), "on disk\n");
+            buffer.edit([(0..0, "second edit\n")], None, cx);
+        });
+        fs.save(
+            Path::new(path!("/root/tracked")),
+            &"external edit\n".into(),
+            text::LineEnding::Unix,
+        )
+        .await
+        .unwrap();
+        git_store
+            .update(cx, |git_store, cx| git_store.force_reload(cx))
+            .await
+            .unwrap();
+        buffer.read_with(cx, |buffer, _| {
+            assert!(buffer.has_conflict());
+            assert_eq!(buffer.text(), "second edit\non disk\n");
         });
         assert!(fs.buffered_event_count() > 0);
     }
@@ -2495,7 +2512,13 @@ mod repository_activation_tests {
         });
         let git_store = project.read_with(cx, |project, _| project.git_store().clone());
         let mut reload = git_store.update(cx, |git_store, cx| git_store.force_reload(cx));
+        cx.executor().run_until_parked();
         assert!(futures::poll!(&mut reload).is_pending());
+        let trailing_reloads = git_store.update(cx, |git_store, cx| {
+            (0..32)
+                .map(|_| git_store.force_reload(cx))
+                .collect::<Vec<_>>()
+        });
         fs.save(
             Path::new(path!("/root/tracked")),
             &"after".into(),
@@ -2509,6 +2532,9 @@ mod repository_activation_tests {
             refresh.await.unwrap();
         }
         reload.await.unwrap();
+        for reload in trailing_reloads {
+            reload.await.unwrap();
+        }
         repository.read_with(cx, |repo, _| {
             assert!(repo.status_for_path(&repo_path("tracked")).is_some());
             assert!(repo.scan_id <= initial_scan_id + 4);
