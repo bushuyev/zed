@@ -3387,6 +3387,84 @@ async fn test_send_keystrokes_no_key_equivalent_mapping_46509(cx: &mut gpui::Tes
 }
 
 #[gpui::test]
+async fn test_project_panel_filter_with_vim_keymap(cx: &mut TestAppContext) {
+    use gpui::{Focusable as _, UpdateGlobal as _};
+    use project_panel::ProjectPanel;
+    use settings::KeymapFile;
+
+    VimTestContext::init(cx);
+    cx.update(|cx| {
+        editor::init(cx);
+        SettingsStore::update_global(cx, |store, cx| {
+            store.update_user_settings(cx, |settings| settings.vim_mode = Some(true));
+        });
+        for asset in ["keymaps/default-linux.json", "keymaps/vim.json"] {
+            let bindings = KeymapFile::load_asset_allow_partial_failure(asset, cx).unwrap();
+            cx.bind_keys(bindings);
+        }
+    });
+    let fs = FakeFs::new(cx.background_executor.clone());
+    fs.insert_tree(
+        path!("/dir"),
+        json!({"files": {"drjk_one.rs": "", "drjk_two.rs": ""}}),
+    )
+    .await;
+    let project = project::Project::test(fs, [path!("/dir").as_ref()], cx).await;
+    let window = cx.add_window(|window, cx| MultiWorkspace::test_new(project, window, cx));
+    let workspace = window
+        .read_with(cx, |multi, _| multi.workspace().clone())
+        .unwrap();
+    let cx = &mut VisualTestContext::from_window(window.into(), cx);
+    let (weak_workspace, async_window) = workspace.update_in(cx, |workspace, window, cx| {
+        (workspace.weak_handle(), window.to_async(cx))
+    });
+    let panel = ProjectPanel::load(weak_workspace, async_window)
+        .await
+        .unwrap();
+    workspace.update_in(cx, |workspace, window, cx| {
+        workspace.add_panel(panel.clone(), window, cx);
+        workspace.open_panel::<ProjectPanel>(window, cx);
+        window.focus(&panel.focus_handle(cx), cx);
+    });
+    cx.run_until_parked();
+    cx.simulate_keystrokes("?");
+    cx.simulate_keystrokes("d r j k");
+    cx.simulate_keystrokes("ctrl-j enter");
+    workspace.update_in(cx, |workspace, window, cx| {
+        let active = workspace.active_item(cx).unwrap();
+        assert_eq!(
+            active.project_path(cx).unwrap().path.as_unix_str(),
+            "files/drjk_two.rs"
+        );
+        let editor = active.downcast::<Editor>().unwrap();
+        assert!(editor.focus_handle(cx).is_focused(window));
+        assert_eq!(
+            editor
+                .read(cx)
+                .addon::<VimAddon>()
+                .unwrap()
+                .entity
+                .read(cx)
+                .mode,
+            Mode::Normal
+        );
+        window.focus(&panel.focus_handle(cx), cx);
+    });
+    cx.simulate_keystrokes("?");
+    cx.simulate_keystrokes("d escape");
+    cx.simulate_keystrokes("/");
+    workspace.read_with(cx, |workspace, cx| {
+        assert!(
+            workspace
+                .active_item(cx)
+                .unwrap()
+                .downcast::<ProjectSearchView>()
+                .is_some()
+        );
+    });
+}
+
+#[gpui::test]
 async fn test_project_search_opens_in_normal_mode(cx: &mut gpui::TestAppContext) {
     VimTestContext::init(cx);
 

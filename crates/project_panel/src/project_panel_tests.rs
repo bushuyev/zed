@@ -8,7 +8,7 @@ use git::{
 };
 use gpui::{
     AnyWindowHandle, Empty, Entity, InputEvent as _, KeyDownEvent, Keystroke, Size, TestAppContext,
-    VisualTestContext,
+    UpdateGlobal, VisualTestContext,
 };
 use itertools::iproduct;
 use language::{
@@ -29,6 +29,349 @@ use workspace::{
     notifications::simple_message_notification::MessageNotification,
     register_project_item,
 };
+
+async fn project_panel_filter_fixture(
+    cx: &mut TestAppContext,
+) -> (
+    Entity<ProjectPanel>,
+    Entity<Workspace>,
+    Arc<FakeFs>,
+    VisualTestContext,
+) {
+    init_test_with_editor(cx);
+    cx.update(|cx| {
+        let bindings = settings::KeymapFile::load_asset_allow_partial_failure(
+            "keymaps/default-linux.json",
+            cx,
+        )
+        .unwrap();
+        cx.bind_keys(bindings);
+    });
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree(
+        path!("/code"),
+        json!({
+            ".gitignore": "ignored*\n",
+            "crates": {
+                "core": {"src": {"Tensor.rs": "", "config.rs": ""}},
+                "worker": {"src": {"tensor.rs": "", "tensor_cache.rs": ""}},
+            },
+            "tests": {"integration.rs": ""},
+            "ignored_tensor.rs": "",
+            "d-r-j-k": "",
+        }),
+    )
+    .await;
+    fs.insert_tree(path!("/tools"), json!({"tensor": {"readme.txt": ""}}))
+        .await;
+    let project = Project::test(
+        fs.clone(),
+        [path!("/code").as_ref(), path!("/tools").as_ref()],
+        cx,
+    )
+    .await;
+    let window = cx.add_window(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+    let workspace = window
+        .read_with(cx, |multi, _| multi.workspace().clone())
+        .unwrap();
+    let mut window_cx = VisualTestContext::from_window(window.into(), cx);
+    let panel = workspace.update_in(&mut window_cx, |workspace, window, cx| {
+        let panel = ProjectPanel::new(workspace, window, cx);
+        workspace.add_panel(panel.clone(), window, cx);
+        workspace.open_panel::<ProjectPanel>(window, cx);
+        panel
+    });
+    window_cx.run_until_parked();
+    (panel, workspace, fs, window_cx)
+}
+
+#[gpui::test]
+async fn test_project_panel_filter_keyboard_and_tree(cx: &mut TestAppContext) {
+    let (panel, workspace, _, mut cx) = project_panel_filter_fixture(cx).await;
+    panel.update_in(&mut cx, |panel, window, cx| {
+        let (worktree_id, entry) = panel.entry_at_index(0).unwrap();
+        let selection = SelectedEntry {
+            worktree_id,
+            entry_id: entry.id,
+        };
+        panel.selection = Some(selection);
+        panel.marked_entries.push(selection);
+        window.focus(&panel.focus_handle, cx);
+    });
+    let original = visible_entries_as_strings(&panel, 0..30, &mut cx);
+    assert!(original.iter().any(|row| row.contains("> crates")));
+
+    cx.simulate_keystrokes("?");
+    panel.update_in(&mut cx, |panel, window, cx| {
+        assert!(panel.filter.is_some());
+        assert!(panel.filter_editor.focus_handle(cx).is_focused(window));
+        assert!(!panel.filter_editor.read(cx).use_modal_editing());
+    });
+    cx.simulate_keystrokes("d r j k / ?");
+    panel.read_with(&cx, |panel, cx| {
+        assert_eq!(panel.filter_editor.read(cx).text(cx), "drjk/?");
+        assert!(panel.state.edit_state.is_none());
+    });
+    cx.simulate_keystrokes("ctrl-a backspace");
+    assert_eq!(visible_entries_as_strings(&panel, 0..30, &mut cx), original);
+    cx.simulate_input("tensor");
+    let rows = visible_entries_as_strings(&panel, 0..30, &mut cx);
+    assert!(rows.iter().any(|row| row.contains("Tensor.rs")));
+    assert!(rows.iter().any(|row| row.contains("tensor_cache.rs")));
+    assert!(!rows.iter().any(|row| row.contains("integration.rs")
+        || row.contains("config.rs")
+        || row.contains("readme.txt")));
+    panel.read_with(&cx, |panel, _| {
+        let filter = panel.filter.as_ref().unwrap();
+        assert_eq!(filter.ordered_matches.len(), 5);
+        assert_eq!(panel.selection, filter.ordered_matches.first().copied());
+    });
+    cx.simulate_keystrokes("ctrl-k");
+    panel.read_with(&cx, |panel, _| {
+        assert_eq!(
+            panel.selection,
+            panel
+                .filter
+                .as_ref()
+                .unwrap()
+                .ordered_matches
+                .last()
+                .copied()
+        );
+    });
+    cx.simulate_keystrokes("down");
+    cx.simulate_keystrokes("ctrl-j");
+    cx.simulate_keystrokes("up");
+    panel.read_with(&cx, |panel, _| {
+        assert_eq!(
+            panel.selection,
+            panel
+                .filter
+                .as_ref()
+                .unwrap()
+                .ordered_matches
+                .first()
+                .copied()
+        );
+    });
+    cx.simulate_keystrokes("escape");
+    assert_eq!(visible_entries_as_strings(&panel, 0..30, &mut cx), original);
+    panel.update_in(&mut cx, |panel, window, _| {
+        assert!(panel.focus_handle.is_focused(window));
+    });
+
+    cx.simulate_keystrokes("?");
+    cx.simulate_input("worker/src/tensor_cache");
+    cx.simulate_keystrokes("enter");
+    panel.read_with(&cx, |panel, cx| {
+        assert!(panel.filter.is_none());
+        assert_eq!(
+            panel.selected_entry(cx).unwrap().1.path.as_unix_str(),
+            "crates/worker/src/tensor_cache.rs"
+        );
+        assert!(
+            panel
+                .index_for_selection(panel.selection.unwrap())
+                .is_some()
+        );
+    });
+    workspace.read_with(&cx, |workspace, cx| {
+        assert_eq!(
+            workspace
+                .active_item(cx)
+                .unwrap()
+                .project_path(cx)
+                .unwrap()
+                .path
+                .as_unix_str(),
+            "crates/worker/src/tensor_cache.rs"
+        );
+    });
+}
+
+#[gpui::test]
+async fn test_project_panel_filter_updates_and_invalid_query(cx: &mut TestAppContext) {
+    let (panel, workspace, fs, mut cx) = project_panel_filter_fixture(cx).await;
+    panel.update_in(&mut cx, |panel, window, cx| {
+        window.focus(&panel.focus_handle, cx);
+        panel.toggle_filter(&ToggleFilter, window, cx);
+        panel.set_filter_query("tensor".into(), window, cx);
+        panel.set_filter_query("config".into(), window, cx);
+        panel.confirm_filter(&ConfirmFilter, window, cx);
+        panel.clear_filter(&ClearFilter, window, cx);
+    });
+    cx.run_until_parked();
+    panel.read_with(&cx, |panel, _| assert!(panel.filter.is_none()));
+    workspace.read_with(&cx, |workspace, cx| {
+        assert!(workspace.active_item(cx).is_none())
+    });
+
+    cx.simulate_keystrokes("?");
+    cx.simulate_input("tensor_cache");
+    panel.read_with(&cx, |panel, _| {
+        assert_eq!(panel.filter.as_ref().unwrap().ordered_matches.len(), 1)
+    });
+    fs.remove_file(
+        Path::new(path!("/code/crates/worker/src/tensor_cache.rs")),
+        fs::RemoveOptions::default(),
+    )
+    .await
+    .unwrap();
+    cx.run_until_parked();
+    panel.read_with(&cx, |panel, _| assert!(panel.selection.is_none()));
+    fs.insert_tree(
+        path!("/code/crates/worker/src"),
+        json!({"tensor_cache_new.rs": ""}),
+    )
+    .await;
+    cx.run_until_parked();
+    panel.read_with(&cx, |panel, cx| {
+        assert_eq!(
+            panel.selected_entry(cx).unwrap().1.path.file_name(),
+            Some("tensor_cache_new.rs")
+        )
+    });
+
+    cx.dispatch_action(ToggleFilterRegex);
+    cx.simulate_keystrokes("ctrl-a");
+    cx.simulate_input("[");
+    cx.simulate_keystrokes("enter");
+    panel.read_with(&cx, |panel, _| {
+        assert!(matches!(
+            panel.filter.as_ref().unwrap().results,
+            FilterResults::Invalid(_)
+        ));
+        assert!(panel.selection.is_none());
+    });
+    cx.dispatch_action(ToggleFilterRegex);
+    cx.simulate_keystrokes("ctrl-a");
+    cx.simulate_input("tensor");
+    cx.simulate_keystrokes("ctrl-k enter");
+    panel.update_in(&mut cx, |panel, window, cx| {
+        assert!(panel.filter.is_none());
+        assert!(panel.focus_handle.is_focused(window));
+        let (worktree, entry) = panel.selected_entry(cx).unwrap();
+        assert!(entry.is_dir());
+        assert_eq!(entry.path.file_name(), Some("tensor"));
+        assert!(panel.state.expanded_dir_ids[&worktree.id()].contains(&entry.id));
+    });
+}
+
+#[gpui::test]
+async fn test_project_panel_filter_respects_visibility_and_mouse_open(cx: &mut TestAppContext) {
+    let (panel, workspace, fs, mut cx) = project_panel_filter_fixture(cx).await;
+    fs.insert_tree(path!("/code"), json!({"tensor_hidden.rs": ""}))
+        .await;
+    cx.update(|_, cx| {
+        SettingsStore::update_global(cx, |store, cx| {
+            store.update_user_settings(cx, |settings| {
+                let panel = settings.project_panel.get_or_insert_default();
+                panel.auto_fold_dirs = Some(true);
+                panel.hide_gitignore = Some(true);
+                panel.hide_hidden = Some(true);
+                settings.project.worktree.hidden_files =
+                    Some(SplicingVec::from(vec!["**/tensor_hidden.rs".to_string()]));
+            });
+        });
+    });
+    cx.run_until_parked();
+
+    select_path_with_mark(&panel, "code/crates", &mut cx);
+    panel.update_in(&mut cx, |panel, window, cx| {
+        panel.new_file(&NewFile, window, cx);
+        panel.toggle_filter(&ToggleFilter, window, cx);
+        assert!(panel.state.edit_state.is_some());
+        assert!(panel.filter.is_none());
+        panel.cancel(&Cancel, window, cx);
+    });
+    cx.run_until_parked();
+    cx.simulate_keystrokes("?");
+    cx.simulate_input("tensor");
+    let rows = visible_entries_as_strings(&panel, 0..30, &mut cx);
+    assert!(rows.iter().any(|row| row.contains("worker/src")));
+    assert!(
+        !rows
+            .iter()
+            .any(|row| row.contains("tensor_hidden") || row.contains("ignored_tensor"))
+    );
+    panel.read_with(&cx, |panel, _| {
+        assert_eq!(panel.filter.as_ref().unwrap().ordered_matches.len(), 4);
+    });
+    click_project_entry(
+        &panel,
+        "code/crates/worker/src/tensor.rs",
+        Modifiers::none(),
+        &mut cx,
+    );
+    panel.read_with(&cx, |panel, cx| {
+        assert!(panel.filter.is_none());
+        assert_eq!(
+            panel.selected_entry(cx).unwrap().1.path.as_unix_str(),
+            "crates/worker/src/tensor.rs"
+        );
+    });
+    workspace.read_with(&cx, |workspace, cx| {
+        assert_eq!(
+            workspace
+                .active_item(cx)
+                .unwrap()
+                .project_path(cx)
+                .unwrap()
+                .path
+                .as_unix_str(),
+            "crates/worker/src/tensor.rs"
+        );
+    });
+}
+
+#[gpui::test]
+async fn test_project_panel_filter_restores_scroll_and_handles_deleted_selection(
+    cx: &mut TestAppContext,
+) {
+    let (panel, _, fs, mut cx) = project_panel_filter_fixture(cx).await;
+    let files: serde_json::Map<_, _> = (0..100)
+        .map(|index| (format!("filler_{index:03}.rs"), json!("")))
+        .collect();
+    fs.insert_tree(path!("/code"), serde_json::Value::Object(files))
+        .await;
+    cx.run_until_parked();
+    select_path_with_mark(&panel, "code/filler_060.rs", &mut cx);
+    panel.update_in(&mut cx, |panel, window, cx| {
+        window.focus(&panel.focus_handle, cx);
+        panel
+            .scroll_handle
+            .scroll_to_item_strict(60, ScrollStrategy::Top);
+        cx.notify();
+    });
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    let original_scroll = panel.read_with(&cx, |panel, _| panel.scroll_handle.offset());
+    assert!(original_scroll.y < px(0.));
+    cx.simulate_keystrokes("?");
+    cx.simulate_input("integration.rs");
+    cx.simulate_keystrokes("escape");
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    panel.read_with(&cx, |panel, cx| {
+        assert_eq!(panel.scroll_handle.offset(), original_scroll);
+        assert_eq!(
+            panel.selected_entry(cx).unwrap().1.path.as_unix_str(),
+            "filler_060.rs"
+        );
+    });
+    cx.simulate_keystrokes("?");
+    cx.simulate_input("integration.rs");
+    fs.remove_file(
+        Path::new(path!("/code/filler_060.rs")),
+        fs::RemoveOptions::default(),
+    )
+    .await
+    .unwrap();
+    cx.run_until_parked();
+    cx.simulate_keystrokes("escape");
+    panel.read_with(&cx, |panel, _| {
+        assert!(panel.selection.is_none());
+        assert!(panel.filter.is_none());
+    });
+}
 
 #[gpui::test]
 async fn test_visible_list(cx: &mut gpui::TestAppContext) {

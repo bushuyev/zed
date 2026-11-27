@@ -1,3 +1,4 @@
+mod filter;
 pub mod project_panel_settings;
 mod undo;
 mod utils;
@@ -13,6 +14,7 @@ use editor::{
     },
 };
 use file_icons::FileIcons;
+use filter::{Filter, FilterResults, MatchTree};
 use fs::TrashId;
 use git::status::GitSummary;
 use git_ui_core::file_diff_view::FileDiffView;
@@ -54,15 +56,19 @@ use std::{
     collections::HashSet,
     ops::{Neg, Range},
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant},
 };
 use svg_preview::svg_preview_view::SvgPreviewView;
 use theme_settings::ThemeSettings;
 use ui::{
-    ContextMenu, DecoratedIcon, IconDecoration, IconDecorationKind, IndentGuideColors,
-    IndentGuideLayout, Indicator, KeyBinding, ListItem, ListItemSpacing, ProjectEmptyState,
-    ScrollAxes, ScrollableHandle, Scrollbars, StickyCandidate, Tooltip, WithScrollbar, prelude::*,
+    ContextMenu, DecoratedIcon, HighlightedLabel, IconDecoration, IconDecorationKind,
+    IndentGuideColors, IndentGuideLayout, Indicator, KeyBinding, ListItem, ListItemSpacing,
+    ProjectEmptyState, ScrollAxes, ScrollableHandle, Scrollbars, StickyCandidate, Tooltip,
+    WithScrollbar, prelude::*,
 };
 use util::{
     ResultExt, TryFutureExt,
@@ -154,6 +160,8 @@ pub struct ProjectPanel {
     selection: Option<SelectedEntry>,
     context_menu: Option<DeployedContextMenu>,
     filename_editor: Entity<Editor>,
+    filter_editor: Entity<Editor>,
+    filter: Option<Filter>,
     clipboard: Option<ClipboardEntry>,
     _dragged_entry_destination: Option<Arc<Path>>,
     workspace: WeakEntity<Workspace>,
@@ -176,6 +184,8 @@ struct UpdateVisibleEntriesTask {
     _visible_entries_task: Task<()>,
     focus_filename_editor: bool,
     autoscroll: bool,
+    restore_scroll: Option<Point<Pixels>>,
+    canceled: Arc<AtomicBool>,
 }
 
 #[derive(Debug)]
@@ -190,7 +200,15 @@ impl Default for UpdateVisibleEntriesTask {
             _visible_entries_task: Task::ready(()),
             focus_filename_editor: Default::default(),
             autoscroll: Default::default(),
+            restore_scroll: None,
+            canceled: Arc::default(),
         }
+    }
+}
+
+impl Drop for UpdateVisibleEntriesTask {
+    fn drop(&mut self) {
+        self.canceled.store(true, Ordering::Relaxed);
     }
 }
 
@@ -425,6 +443,22 @@ actions!(
         ToggleHideHidden,
         /// Starts a new search in the selected directory.
         NewSearchInDirectory,
+        /// Opens or closes the Project Panel file and directory filter.
+        ToggleFilter,
+        /// Closes the Project Panel filter and restores the previous tree.
+        ClearFilter,
+        /// Opens the matching file or reveals and expands the matching directory.
+        ConfirmFilter,
+        /// Selects the next Project Panel filter match.
+        SelectNextMatch,
+        /// Selects the previous Project Panel filter match.
+        SelectPreviousMatch,
+        /// Toggles case sensitivity for Project Panel filtering.
+        ToggleFilterCaseSensitive,
+        /// Toggles regular expression matching for Project Panel filtering.
+        ToggleFilterRegex,
+        /// Toggles fuzzy matching for Project Panel filtering.
+        ToggleFilterFuzzy,
         /// Unfolds the selected directory.
         UnfoldDirectory,
         /// Folds the selected directory.
@@ -567,6 +601,9 @@ pub fn init(cx: &mut App) {
             workspace.open_panel::<ProjectPanel>(window, cx);
             if let Some(panel) = workspace.panel::<ProjectPanel>(cx) {
                 panel.update(cx, |panel, cx| {
+                    if panel.filter.is_some() {
+                        return;
+                    }
                     if let Some(first_marked) = panel.marked_entries.first() {
                         let first_marked = *first_marked;
                         panel.marked_entries.clear();
@@ -745,7 +782,9 @@ impl ProjectPanel {
                 window,
                 |this, project, event, window, cx| match event {
                     project::Event::ActiveEntryChanged(Some(entry_id)) => {
-                        if ProjectPanelSettings::get_global(cx).auto_reveal_entries {
+                        if this.filter.is_none()
+                            && ProjectPanelSettings::get_global(cx).auto_reveal_entries
+                        {
                             this.reveal_entry(project.clone(), *entry_id, true, window, cx)
                                 .ok();
                         }
@@ -759,7 +798,7 @@ impl ProjectPanel {
                                 item.act_as_type(TypeId::of::<FileDiffView>(), cx).is_some()
                             })
                             .unwrap_or(false);
-                        if !is_active_item_file_diff_view {
+                        if this.filter.is_none() && !is_active_item_file_diff_view {
                             this.marked_entries.clear();
                         }
                     }
@@ -793,12 +832,14 @@ impl ProjectPanel {
                     }
                     project::Event::WorktreeRemoved(id) => {
                         this.state.expanded_dir_ids.remove(id);
+                        this.invalidate_filter();
                         this.update_visible_entries(None, false, false, window, cx);
                         cx.notify();
                     }
                     project::Event::WorktreeUpdatedEntries(_, _)
                     | project::Event::WorktreeAdded(_)
                     | project::Event::WorktreeOrderChanged => {
+                        this.invalidate_filter();
                         this.update_visible_entries(None, false, false, window, cx);
                         cx.notify();
                     }
@@ -816,6 +857,21 @@ impl ProjectPanel {
             .detach();
 
             let filename_editor = cx.new(|cx| Editor::single_line(window, cx));
+            let filter_editor = cx.new(|cx| {
+                let mut editor = Editor::single_line(window, cx);
+                editor.set_placeholder_text("Filter files and folders…", window, cx);
+                editor
+            });
+            cx.subscribe_in(
+                &filter_editor,
+                window,
+                |panel, editor, event, window, cx| {
+                    if matches!(event, EditorEvent::BufferEdited) {
+                        panel.set_filter_query(editor.read(cx).text(cx), window, cx);
+                    }
+                },
+            )
+            .detach();
 
             cx.subscribe_in(
                 &filename_editor,
@@ -863,19 +919,18 @@ impl ProjectPanel {
             cx.observe_global_in::<SettingsStore>(window, move |this, window, cx| {
                 let new_settings = *ProjectPanelSettings::get_global(cx);
                 if project_panel_settings != new_settings {
-                    if project_panel_settings.hide_gitignore != new_settings.hide_gitignore {
-                        this.update_visible_entries(None, false, false, window, cx);
+                    let visibility_changed = project_panel_settings.hide_gitignore
+                        != new_settings.hide_gitignore
+                        || project_panel_settings.hide_root != new_settings.hide_root
+                        || project_panel_settings.hide_hidden != new_settings.hide_hidden;
+                    if visibility_changed {
+                        this.invalidate_filter();
                     }
-                    if project_panel_settings.hide_root != new_settings.hide_root {
-                        this.update_visible_entries(None, false, false, window, cx);
-                    }
-                    if project_panel_settings.hide_hidden != new_settings.hide_hidden {
-                        this.update_visible_entries(None, false, false, window, cx);
-                    }
-                    if project_panel_settings.sort_mode != new_settings.sort_mode {
-                        this.update_visible_entries(None, false, false, window, cx);
-                    }
-                    if project_panel_settings.sort_order != new_settings.sort_order {
+                    if visibility_changed
+                        || project_panel_settings.sort_mode != new_settings.sort_mode
+                        || project_panel_settings.sort_order != new_settings.sort_order
+                        || project_panel_settings.auto_fold_dirs != new_settings.auto_fold_dirs
+                    {
                         this.update_visible_entries(None, false, false, window, cx);
                     }
                     if project_panel_settings.sticky_scroll && !new_settings.sticky_scroll {
@@ -902,6 +957,8 @@ impl ProjectPanel {
                 selection: None,
                 context_menu: None,
                 filename_editor,
+                filter_editor,
+                filter: None,
                 clipboard: None,
                 _dragged_entry_destination: None,
                 workspace: workspace.weak_handle(),
@@ -1107,6 +1164,9 @@ impl ProjectPanel {
     }
 
     fn focus_in(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.filter.is_some() && self.focus_handle.is_focused(window) {
+            window.focus(&self.filter_editor.focus_handle(cx), cx);
+        }
         if !self.focus_handle.contains_focused(window, cx) {
             cx.emit(Event::Focus);
         }
@@ -2460,6 +2520,9 @@ impl ProjectPanel {
     }
 
     fn add_entry(&mut self, is_dir: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.filter.is_some() {
+            return;
+        }
         let Some((worktree_id, entry_id)) = self
             .selection
             .map(|entry| (entry.worktree_id, entry.entry_id))
@@ -2627,6 +2690,9 @@ impl ProjectPanel {
     }
 
     fn rename(&mut self, _: &Rename, window: &mut Window, cx: &mut Context<Self>) {
+        if self.filter.is_some() {
+            return;
+        }
         self.rename_impl(None, window, cx);
     }
 
@@ -4638,10 +4704,35 @@ impl ProjectPanel {
             .collect();
         let hide_root = settings.hide_root && visible_worktrees.len() == 1;
         let hide_hidden = settings.hide_hidden;
+        let filter_query = self
+            .filter
+            .as_ref()
+            .filter(|filter| !filter.query.text.is_empty())
+            .map(|filter| (filter.query.clone(), filter.results.clone()));
+        let scans_filter = matches!(&filter_query, Some((_, FilterResults::Pending)));
+        let canceled = Arc::new(AtomicBool::new(false));
+        let search_canceled = canceled.clone();
 
         let visible_entries_task = cx.spawn_in(window, async move |this, cx| {
-            let new_state = cx
+            let result = cx
                 .background_spawn(async move {
+                    let filter_results = match filter_query {
+                        Some((query, FilterResults::Pending)) => Some(MatchTree::build(
+                            &query,
+                            &visible_worktrees,
+                            hide_root,
+                            hide_gitignore,
+                            hide_hidden,
+                            &search_canceled,
+                        )?),
+                        Some((_, cached)) => Some(cached),
+                        None => None,
+                    };
+                    let filter_tree = match &filter_results {
+                        Some(FilterResults::Ready(tree)) => Some(tree),
+                        _ => None,
+                    };
+                    let mut ordered_matches = Vec::new();
                     for (worktree_snapshot, is_local) in visible_worktrees {
                         let worktree_id = worktree_snapshot.id();
 
@@ -4665,6 +4756,19 @@ impl ProjectPanel {
                         let mut auto_folded_ancestors = vec![];
                         let worktree_abs_path = worktree_snapshot.abs_path();
                         while let Some(entry) = entry_iter.entry() {
+                            if search_canceled.load(Ordering::Relaxed) {
+                                return None;
+                            }
+                            let selection = SelectedEntry {
+                                worktree_id,
+                                entry_id: entry.id,
+                            };
+                            if filter_results.is_some()
+                                && !filter_tree.is_some_and(|tree| tree.contains(selection))
+                            {
+                                entry_iter.advance_to_sibling();
+                                continue;
+                            }
                             if hide_root && Some(entry.entry) == worktree_snapshot.root_entry() {
                                 if new_entry_parent_id == Some(entry.id) {
                                     visible_worktree_entries.push(Self::create_new_git_entry(
@@ -4680,6 +4784,7 @@ impl ProjectPanel {
                             if auto_collapse_dirs && entry.kind.is_dir() {
                                 auto_folded_ancestors.push(entry.id);
                                 if !new_state.is_unfolded(&entry.id)
+                                    && !filter_tree.is_some_and(|tree| tree.matches(selection))
                                     && let Some(root_path) = worktree_snapshot.root_entry()
                                 {
                                     let mut child_entries =
@@ -4688,6 +4793,12 @@ impl ProjectPanel {
                                         && entry.path != root_path.path
                                         && child_entries.next().is_none()
                                         && child.kind.is_dir()
+                                        && filter_tree.is_none_or(|tree| {
+                                            tree.contains(SelectedEntry {
+                                                worktree_id,
+                                                entry_id: child.id,
+                                            })
+                                        })
                                     {
                                         entry_iter.advance();
 
@@ -4750,11 +4861,15 @@ impl ProjectPanel {
                                 let is_loaded = is_local && entry.kind == EntryKind::Dir;
                                 // A missing chevron reads as "empty", so a directory keeps it until
                                 // it is loaded.
-                                if is_loaded
-                                    && !precedes_new_entry
-                                    && !worktree_snapshot.child_entries(&entry.path).any(|child| {
-                                        is_entry_shown(child, hide_gitignore, hide_hidden)
-                                    })
+                                if filter_tree.is_some_and(|tree| !tree.has_children(selection))
+                                    || (filter_results.is_none()
+                                        && is_loaded
+                                        && !precedes_new_entry
+                                        && !worktree_snapshot.child_entries(&entry.path).any(
+                                            |child| {
+                                                is_entry_shown(child, hide_gitignore, hide_hidden)
+                                            },
+                                        ))
                                 {
                                     new_state.empty_dir_ids.insert(entry.id);
                                 }
@@ -4840,6 +4955,11 @@ impl ProjectPanel {
                                 }
                             }
 
+                            if filter_results.is_some() {
+                                entry_iter.advance();
+                                continue;
+                            }
+
                             let expanded_dir_ids =
                                 match new_state.expanded_dir_ids.entry(worktree_id) {
                                     hash_map::Entry::Occupied(e) => e.into_mut(),
@@ -4867,6 +4987,17 @@ impl ProjectPanel {
                             sort_mode,
                             sort_order,
                         );
+                        if let Some(tree) = filter_tree {
+                            ordered_matches.extend(
+                                visible_worktree_entries
+                                    .iter()
+                                    .map(|entry| SelectedEntry {
+                                        worktree_id,
+                                        entry_id: entry.id,
+                                    })
+                                    .filter(|&selection| tree.matches(selection)),
+                            );
+                        }
                         new_state.visible_entries.push(VisibleEntriesForWorktree {
                             worktree_id,
                             entries: visible_worktree_entries,
@@ -4893,11 +5024,38 @@ impl ProjectPanel {
                             new_state.max_width_item_index = Some(visited_worktrees_length + index);
                         }
                     }
-                    new_state
+                    Some((
+                        new_state,
+                        filter_results.map(|results| (results, ordered_matches)),
+                    ))
                 })
                 .await;
+            let Some((new_state, filter_results)) = result else {
+                return;
+            };
             this.update_in(cx, |this, window, cx| {
                 this.state = new_state;
+                let mut selection_changed = false;
+                if let Some((results, ordered_matches)) = filter_results
+                    && let Some(filter) = &mut this.filter
+                {
+                    if scans_filter {
+                        log::debug!(
+                            "Project Panel filter found {} matches in {:?}",
+                            ordered_matches.len(),
+                            now.elapsed()
+                        );
+                    }
+                    let selection = this
+                        .selection
+                        .or(filter.saved_selection)
+                        .filter(|selection| ordered_matches.contains(selection))
+                        .or_else(|| ordered_matches.first().copied());
+                    selection_changed = this.selection != selection;
+                    this.selection = selection;
+                    filter.results = results;
+                    filter.ordered_matches = ordered_matches;
+                }
                 if let Some((worktree_id, entry_id)) = new_selected_entry {
                     this.selection = Some(SelectedEntry {
                         worktree_id,
@@ -4923,7 +5081,11 @@ impl ProjectPanel {
                         window.focus(&editor.focus_handle(cx), cx);
                     });
                 }
-                if this.update_visible_entries_task.autoscroll {
+                if let Some(offset) = this.update_visible_entries_task.restore_scroll.take() {
+                    this.scroll_handle.0.borrow_mut().deferred_scroll_to_item = None;
+                    this.scroll_handle.set_offset(offset);
+                    this.update_visible_entries_task.autoscroll = false;
+                } else if this.update_visible_entries_task.autoscroll || selection_changed {
                     this.update_visible_entries_task.autoscroll = false;
                     this.autoscroll(cx);
                 }
@@ -4938,6 +5100,8 @@ impl ProjectPanel {
             focus_filename_editor: focus_filename_editor
                 || self.update_visible_entries_task.focus_filename_editor,
             autoscroll: autoscroll || self.update_visible_entries_task.autoscroll,
+            restore_scroll: self.update_visible_entries_task.restore_scroll,
+            canceled,
         };
     }
 
@@ -6139,6 +6303,13 @@ impl ProjectPanel {
             .is_some_and(|selection| selection.entry_id == entry_id);
 
         let file_name = details.filename.clone();
+        let filter_highlights = self.filter.as_ref().and_then(|filter| {
+            let FilterResults::Ready(tree) = &filter.results else {
+                return None;
+            };
+            tree.matches(selection)
+                .then(|| tree.highlights(&file_name, details.path.as_unix_str()))
+        });
 
         let chevron = details.chevron.clone();
         let mut icon = details.icon.clone();
@@ -6297,7 +6468,7 @@ impl ProjectPanel {
                             .bg(item_colors.drag_over)
                     },
                 )
-                .when(settings.drag_and_drop, |this| {
+                .when(settings.drag_and_drop && self.filter.is_none(), |this| {
                     let path_for_external_paths = path.clone();
                     let path_for_dragged_selection = path.clone();
                     let dragged_selection = DraggedSelection {
@@ -6524,6 +6695,18 @@ impl ProjectPanel {
                     }
                     cx.stop_propagation();
 
+                    if project_panel.filter.is_some() {
+                        if kind.is_dir() && event.click_count() == 1 {
+                            if project_panel.is_filter_match(selection, cx) {
+                                project_panel.selection = Some(selection);
+                                cx.notify();
+                            }
+                        } else {
+                            project_panel.open_filter_match(selection, window, cx);
+                        }
+                        return;
+                    }
+
                     if let Some(selection) =
                         project_panel.selection.filter(|_| event.modifiers().shift)
                     {
@@ -6627,16 +6810,20 @@ impl ProjectPanel {
                     }
                 }),
             )
-            .on_aux_click(
-                cx.listener(move |project_panel, event: &gpui::ClickEvent, _, cx| {
+            .on_aux_click(cx.listener(
+                move |project_panel, event: &gpui::ClickEvent, window, cx| {
                     if !event.is_middle_click() || show_editor || !kind.is_file() {
                         return;
                     }
 
-                    project_panel.open_entry(entry_id, true, false, cx);
+                    if project_panel.filter.is_some() {
+                        project_panel.open_filter_match(selection, window, cx);
+                    } else {
+                        project_panel.open_entry(entry_id, true, false, cx);
+                    }
                     cx.stop_propagation();
-                }),
-            )
+                },
+            ))
             .child(
                 ListItem::new(id)
                     .indent_level(depth)
@@ -6797,9 +6984,13 @@ impl ProjectPanel {
                     .child(if show_editor {
                         h_flex().h_6().w_full().child(self.filename_editor.clone())
                     } else {
-                        h_flex()
-                            .h_6()
-                            .map(|this| match self.state.ancestors.get(&entry_id) {
+                        h_flex().h_6().map(|this| {
+                            match self
+                                .state
+                                .ancestors
+                                .get(&entry_id)
+                                .filter(|_| self.filter.is_none())
+                            {
                                 Some(folded_ancestors) => {
                                     this.children(self.render_folder_elements(
                                         folded_ancestors,
@@ -6818,6 +7009,18 @@ impl ProjectPanel {
                                     ))
                                 }
 
+                                None if filter_highlights.is_some() => this.child(
+                                    HighlightedLabel::new(
+                                        file_name,
+                                        filter_highlights.unwrap_or_default(),
+                                    )
+                                    .single_line()
+                                    .color(filename_text_color)
+                                    .when(settings.bold_folder_labels && kind.is_dir(), |this| {
+                                        this.weight(FontWeight::SEMIBOLD)
+                                    })
+                                    .into_any_element(),
+                                ),
                                 None => this.child(
                                     Label::new(file_name)
                                         .single_line()
@@ -6828,13 +7031,17 @@ impl ProjectPanel {
                                         )
                                         .into_any_element(),
                                 ),
-                            })
+                            }
+                        })
                     })
                     .on_secondary_mouse_down(cx.listener(
                         move |this, event: &MouseDownEvent, window, cx| {
                             // Stop propagation to prevent the catch-all context menu for the project
                             // panel from being deployed.
                             cx.stop_propagation();
+                            if this.filter.is_some() {
+                                return;
+                            }
                             // Some context menu actions apply to all marked entries. If the user
                             // right-clicks on an entry that is not marked, they may not realize the
                             // action applies to multiple entries. To avoid inadvertent changes, all
@@ -7151,7 +7358,13 @@ impl ProjectPanel {
             .get(&worktree_id)
             .map(Vec::as_slice)
             .unwrap_or(&[]);
-        let is_expanded = expanded_entry_ids.binary_search(&entry.id).is_ok();
+        let is_expanded = match self.filter.as_ref().map(|filter| &filter.results) {
+            Some(FilterResults::Ready(tree)) => tree.has_children(SelectedEntry {
+                worktree_id,
+                entry_id: entry.id,
+            }),
+            _ => expanded_entry_ids.binary_search(&entry.id).is_ok(),
+        };
 
         let (chevron, icon) = Self::entry_icons(entry, is_expanded, cx);
         // Without a folder icon, the chevron is all that tells a folder from a file.
@@ -7253,10 +7466,16 @@ impl ProjectPanel {
 
     fn dispatch_context(&self, window: &Window, cx: &Context<Self>) -> KeyContext {
         let mut dispatch_context = KeyContext::new_with_defaults(cx.platform_info().os);
+        if self.filter.is_some() {
+            dispatch_context.add("ProjectPanelFilter");
+            return dispatch_context;
+        }
         dispatch_context.add("ProjectPanel");
         dispatch_context.add("menu");
 
-        let identifier = if self.filename_editor.focus_handle(cx).is_focused(window) {
+        let identifier = if self.state.edit_state.is_some()
+            || self.filename_editor.focus_handle(cx).is_focused(window)
+        {
             "editing"
         } else {
             "not_editing"
@@ -7274,6 +7493,9 @@ impl ProjectPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Result<()> {
+        if self.filter.is_some() {
+            return Ok(());
+        }
         let worktree = project
             .read(cx)
             .worktree_for_entry(entry_id, cx)
@@ -7552,7 +7774,8 @@ impl Render for ProjectPanel {
             self.clear_drag_state(cx);
         }
 
-        let has_worktree = !self.state.visible_entries.is_empty();
+        let filtering = self.filter.is_some();
+        let has_worktree = filtering || !self.state.visible_entries.is_empty();
         let project = self.project.read(cx);
         let panel_settings = ProjectPanelSettings::get_global(cx);
         let indent_size = panel_settings.indent_size;
@@ -7578,6 +7801,7 @@ impl Render for ProjectPanel {
         // version that understands these messages.
         let is_collab = project.is_via_collab();
         let is_local = project.is_local();
+        let is_read_only = project.is_read_only(cx);
 
         if has_worktree {
             let item_count = self
@@ -7654,10 +7878,10 @@ impl Render for ProjectPanel {
                     }
                 }));
             }
-            h_flex()
+            v_flex()
                 .id("project-panel")
                 .group("project-panel")
-                .when(panel_settings.drag_and_drop, |this| {
+                .when(panel_settings.drag_and_drop && !filtering, |this| {
                     this.on_drag_move(cx.listener(handle_drag_move::<ExternalPaths>))
                         .on_drag_move(cx.listener(handle_drag_move::<DraggedSelection>))
                         .on_mouse_exit(cx.listener(|this, _: &MouseExitEvent, window, cx| {
@@ -7676,6 +7900,17 @@ impl Render for ProjectPanel {
                     },
                 ))
                 .key_context(self.dispatch_context(window, cx))
+                .on_action(cx.listener(Self::toggle_filter))
+                .when(filtering, |panel| {
+                    panel
+                        .on_action(cx.listener(Self::clear_filter))
+                        .on_action(cx.listener(Self::confirm_filter))
+                        .on_action(cx.listener(Self::select_next_match))
+                        .on_action(cx.listener(Self::select_previous_match))
+                        .on_action(cx.listener(Self::toggle_filter_case_sensitive))
+                        .on_action(cx.listener(Self::toggle_filter_regex))
+                        .on_action(cx.listener(Self::toggle_filter_fuzzy))
+                })
                 .on_action(cx.listener(Self::scroll_up))
                 .on_action(cx.listener(Self::scroll_down))
                 .on_action(cx.listener(Self::scroll_cursor_center))
@@ -7716,7 +7951,7 @@ impl Render for ProjectPanel {
                 .on_action(cx.listener(Self::remove_from_project))
                 .on_action(cx.listener(Self::compare_marked_files))
                 .on_action(cx.listener(Self::open_context_menu))
-                .when(!project.is_read_only(cx), |el| {
+                .when(!filtering && !is_read_only, |el| {
                     el.on_action(cx.listener(Self::new_file))
                         .on_action(cx.listener(Self::new_directory))
                         .on_action(cx.listener(Self::rename))
@@ -7747,6 +7982,7 @@ impl Render for ProjectPanel {
                         .on_action(cx.listener(Self::download_from_remote))
                 })
                 .track_focus(&self.focus_handle(cx))
+                .children(self.render_filter(cx))
                 .child(
                     v_flex()
                         .child(
@@ -7804,7 +8040,9 @@ impl Render for ProjectPanel {
                                          active_indent_guide: &IndentGuideLayout,
                                          window,
                                          cx| {
-                                            if window.modifiers().secondary(cx) {
+                                            if this.filter.is_none()
+                                                && window.modifiers().secondary(cx)
+                                            {
                                                 let ix = active_indent_guide.offset.y;
                                                 let Some((target_entry, worktree)) = maybe!({
                                                     let (worktree_id, entry) =
@@ -8086,7 +8324,9 @@ impl Render for ProjectPanel {
                                     },
                                 ))
                                 .on_click(cx.listener(|this, event, window, cx| {
-                                    if matches!(event, gpui::ClickEvent::Keyboard(_)) {
+                                    if this.filter.is_some()
+                                        || matches!(event, gpui::ClickEvent::Keyboard(_))
+                                    {
                                         return;
                                     }
                                     cx.stop_propagation();
@@ -8109,7 +8349,7 @@ impl Render for ProjectPanel {
                                         }
                                     }),
                                 )
-                                .when(!project.is_read_only(cx), |el| {
+                                .when(!filtering && !is_read_only, |el| {
                                     el.on_click(cx.listener(
                                         |this, event: &gpui::ClickEvent, window, cx| {
                                             if event.click_count() > 1
@@ -8137,7 +8377,9 @@ impl Render for ProjectPanel {
                                     ))
                                 }),
                         )
-                        .size_full(),
+                        .w_full()
+                        .flex_1()
+                        .min_h_0(),
                 )
                 .custom_scrollbars(
                     {

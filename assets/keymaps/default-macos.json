@@ -1100,6 +1100,19 @@
     "use_key_equivalents": true,
     "bindings": {
       "space": "project_panel::Open",
+      "?": "project_panel::ToggleFilter",
+    },
+  },
+  {
+    "context": "ProjectPanelFilter || (ProjectPanelFilter > Editor)",
+    "bindings": {
+      "down": "project_panel::SelectNextMatch",
+      "up": "project_panel::SelectPreviousMatch",
+      "ctrl-j": "project_panel::SelectNextMatch",
+      "ctrl-k": "project_panel::SelectPreviousMatch",
+      "enter": "project_panel::ConfirmFilter",
+      "escape": "project_panel::ClearFilter",
+      "ctrl-a": "editor::SelectAll",
     },
   },
   {

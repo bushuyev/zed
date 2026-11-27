@@ -12,6 +12,14 @@ status bar.
 
 ![Project Panel](https://images.zed.dev/docs/project-panel/panel.png)
 
+## Filter files and directories
+
+With the Project Panel focused, press `?` to show the filter input, or run {#action project_panel::ToggleFilter} from the command palette. Type part of a file or directory name to filter the tree. The filter searches indexed entries in all visible worktrees, including collapsed directories, and respects the panel's visibility settings.
+
+Use **Up**, **Down**, **Ctrl+K**, or **Ctrl+J** to move between matches. Ancestor folders remain visible and are skipped unless their names also match. **Enter** opens the selected file or reveals and expands the selected directory. **Escape** restores the original tree and selection. Clear the input to show the normal tree while keeping the filter bar open.
+
+By default, the filter matches names without regard to case. Use the case, fuzzy, and regular expression controls beside the match count to change how the pattern is interpreted. Include `/` in a pattern to match worktree-relative paths such as `worker/src/tensor`. Vim mode leaves the filter input ready for typing, and `/` in the normal Project Panel still searches within the selected directory.
+
 ## Navigating
 
 Use the arrow keys to move through entries. {#kb
