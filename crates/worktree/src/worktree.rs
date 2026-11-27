@@ -141,6 +141,7 @@ impl fmt::Debug for LoadedBinaryFile {
 pub struct LocalWorktree {
     snapshot: LocalSnapshot,
     scan_requests_tx: async_channel::Sender<ScanRequest>,
+    rescan_requests_tx: async_channel::Sender<oneshot::Sender<Result<()>>>,
     path_prefixes_to_scan_tx: async_channel::Sender<PathPrefixScanRequest>,
     is_scanning: (watch::Sender<bool>, watch::Receiver<bool>),
     snapshot_subscriptions: VecDeque<(usize, oneshot::Sender<()>)>,
@@ -470,6 +471,7 @@ enum ScanState {
         new_path: Arc<SanitizedPath>,
     },
     RootDeleted,
+    RescanComplete(oneshot::Sender<Result<()>>, Result<()>),
 }
 
 struct UpdateObservationState {
@@ -602,6 +604,7 @@ impl Worktree {
             }
 
             let (scan_requests_tx, scan_requests_rx) = async_channel::unbounded();
+            let (rescan_requests_tx, rescan_requests_rx) = async_channel::bounded(1);
             let (path_prefixes_to_scan_tx, path_prefixes_to_scan_rx) = async_channel::unbounded();
             let mut worktree = LocalWorktree {
                 share_private_files,
@@ -611,6 +614,7 @@ impl Worktree {
                 snapshot_subscriptions: Default::default(),
                 update_observer: None,
                 scan_requests_tx,
+                rescan_requests_tx,
                 path_prefixes_to_scan_tx,
                 _background_scanner_tasks: Vec::new(),
                 fs,
@@ -620,7 +624,12 @@ impl Worktree {
                 scanning_enabled,
                 force_defer_watch: false,
             };
-            worktree.start_background_scanner(scan_requests_rx, path_prefixes_to_scan_rx, cx);
+            worktree.start_background_scanner(
+                scan_requests_rx,
+                rescan_requests_rx,
+                path_prefixes_to_scan_rx,
+                cx,
+            );
             Worktree::Local(worktree)
         }))
     }
@@ -1339,11 +1348,18 @@ impl LocalWorktree {
 
     fn restart_background_scanners(&mut self, cx: &Context<Worktree>) {
         let (scan_requests_tx, scan_requests_rx) = async_channel::unbounded();
+        let (rescan_requests_tx, rescan_requests_rx) = async_channel::bounded(1);
         let (path_prefixes_to_scan_tx, path_prefixes_to_scan_rx) = async_channel::unbounded();
         self.scan_requests_tx = scan_requests_tx;
+        self.rescan_requests_tx = rescan_requests_tx;
         self.path_prefixes_to_scan_tx = path_prefixes_to_scan_tx;
 
-        self.start_background_scanner(scan_requests_rx, path_prefixes_to_scan_rx, cx);
+        self.start_background_scanner(
+            scan_requests_rx,
+            rescan_requests_rx,
+            path_prefixes_to_scan_rx,
+            cx,
+        );
         let always_included_entries = self
             .snapshot
             .entries(true, 0)
@@ -1363,6 +1379,7 @@ impl LocalWorktree {
     fn start_background_scanner(
         &mut self,
         scan_requests_rx: async_channel::Receiver<ScanRequest>,
+        rescan_requests_rx: async_channel::Receiver<oneshot::Sender<Result<()>>>,
         path_prefixes_to_scan_rx: async_channel::Receiver<PathPrefixScanRequest>,
         cx: &Context<Worktree>,
     ) {
@@ -1396,6 +1413,7 @@ impl LocalWorktree {
                     status_updates_tx: scan_states_tx,
                     executor: background,
                     scan_requests_rx,
+                    rescan_requests_rx,
                     path_prefixes_to_scan_rx,
                     next_entry_id,
                     state: async_lock::Mutex::new(BackgroundScannerState {
@@ -1439,6 +1457,9 @@ impl LocalWorktree {
                             *this.is_scanning.0.borrow_mut() = scanning;
                             this.set_snapshot(snapshot, changes, cx);
                             drop(barrier);
+                        }
+                        ScanState::RescanComplete(completion, result) => {
+                            completion.send(result).ok();
                         }
                         ScanState::RootUpdated { new_path } => {
                             this.update_abs_path_and_refresh(new_path, cx);
@@ -1574,6 +1595,10 @@ impl LocalWorktree {
                             if new_repo.git_dir_scan_id != old_repo.git_dir_scan_id
                                 || new_repo.work_directory_abs_path
                                     != old_repo.work_directory_abs_path
+                                || new_repo.dot_git_abs_path != old_repo.dot_git_abs_path
+                                || new_repo.repository_dir_abs_path
+                                    != old_repo.repository_dir_abs_path
+                                || new_repo.common_dir_abs_path != old_repo.common_dir_abs_path
                             {
                                 changes.push(UpdatedGitRepository {
                                     work_directory_id: new_entry_id,
@@ -2153,6 +2178,14 @@ impl LocalWorktree {
             })
             .ok();
         rx
+    }
+
+    pub fn rescan_from_disk(&self, cx: &App) -> Task<Result<()>> {
+        let (completion, result) = oneshot::channel();
+        if self.rescan_requests_tx.try_send(completion).is_err() {
+            return Task::ready(Err(anyhow!("could not queue a worktree rescan")));
+        }
+        cx.background_spawn(async move { result.await.context("worktree rescan canceled")? })
     }
 
     #[cfg(feature = "test-support")]
@@ -3610,7 +3643,7 @@ impl BackgroundScannerState {
         dot_git_path: Arc<RelPath>,
         fs: &dyn Fs,
         watcher: &dyn Watcher,
-    ) {
+    ) -> bool {
         let work_dir_path: Arc<RelPath> = match dot_git_path.parent() {
             Some(parent_dir) => {
                 // Guard against repositories inside the repository metadata
@@ -3621,7 +3654,7 @@ impl BackgroundScannerState {
                     log::debug!(
                         "not building git repository for nested `.git` directory, `.git` path in the worktree: {dot_git_path:?}"
                     );
-                    return;
+                    return false;
                 };
 
                 parent_dir.into()
@@ -3632,7 +3665,7 @@ impl BackgroundScannerState {
                 log::debug!(
                     "not building git repository for the worktree itself, `.git` path in the worktree: {dot_git_path:?}"
                 );
-                return;
+                return false;
             }
         };
 
@@ -3647,7 +3680,8 @@ impl BackgroundScannerState {
             watcher,
         )
         .await
-        .log_err();
+        .log_err()
+        .is_some()
     }
 
     async fn insert_git_repository_for_path(
@@ -3671,8 +3705,11 @@ impl BackgroundScannerState {
             })?;
         let work_directory_abs_path = self.snapshot.work_directory_abs_path(&work_directory);
 
-        let (repository_dir_abs_path, common_dir_abs_path) =
-            discover_git_paths(&dot_git_abs_path, fs).await;
+        let Some((repository_dir_abs_path, common_dir_abs_path)) =
+            valid_git_paths(&dot_git_abs_path, fs).await?
+        else {
+            anyhow::bail!("invalid repository marker at {dot_git_abs_path:?}");
+        };
         watcher
             .add(&common_dir_abs_path)
             .context("failed to add common directory to watcher")
@@ -4493,6 +4530,7 @@ struct BackgroundScanner {
     status_updates_tx: UnboundedSender<ScanState>,
     executor: BackgroundExecutor,
     scan_requests_rx: async_channel::Receiver<ScanRequest>,
+    rescan_requests_rx: async_channel::Receiver<oneshot::Sender<Result<()>>>,
     path_prefixes_to_scan_rx: async_channel::Receiver<PathPrefixScanRequest>,
     next_entry_id: Arc<AtomicUsize>,
     phase: BackgroundScannerPhase,
@@ -4637,7 +4675,7 @@ impl BackgroundScanner {
 
         // Perform an initial scan of the directory.
         drop(scan_job_tx);
-        self.scan_dirs(true, scan_job_rx).await;
+        self.scan_dirs(true, scan_job_rx).await.log_err();
         {
             let mut state = self.state.lock().await;
             state.snapshot.completed_scan_id = state.snapshot.scan_id;
@@ -4732,6 +4770,18 @@ impl BackgroundScanner {
                     let Ok(request) = request else { break };
                     if !self.process_scan_request(request, false).await {
                         return;
+                    }
+                }
+
+                request = self.rescan_requests_rx.recv().fuse() => {
+                    let Ok(completion) = request else { break };
+                    let path = self.state.lock().await.snapshot.abs_path.as_path().to_path_buf();
+                    let result = self.scan_events(vec![PathEvent {
+                        path,
+                        kind: Some(PathEventKind::Rescan),
+                    }], true).await;
+                    if self.status_updates_tx.unbounded_send(ScanState::RescanComplete(completion, result)).is_err() {
+                        break;
                     }
                 }
 
@@ -4977,13 +5027,20 @@ impl BackgroundScanner {
         }
     }
 
-    async fn process_events(&self, mut events: Vec<PathEvent>) {
+    async fn process_events(&self, events: Vec<PathEvent>) {
+        self.scan_events(events, false).await.log_err();
+    }
+
+    async fn scan_events(&self, mut events: Vec<PathEvent>, reconcile: bool) -> Result<()> {
         let root_path = self.state.lock().await.snapshot.abs_path.clone();
         let root_canonical_path = match self.fs.canonicalize(root_path.as_path()).await {
             Ok(path) => path,
             Err(error) => {
+                if reconcile {
+                    return Err(error).with_context(|| format!("resolving worktree {root_path:?}"));
+                }
                 self.report_root_moved_or_deleted(&root_path, &error).await;
-                return;
+                return Ok(());
             }
         };
         let root_canonical_path = SanitizedPath::new(&root_canonical_path);
@@ -5139,7 +5196,9 @@ impl BackgroundScanner {
                 // directories. Reload the git state of every repository with a git
                 // directory under the rescanned path, since changes there may have
                 // gone unseen.
-                if self.track_git_repositories && matches!(event.kind, Some(PathEventKind::Rescan))
+                if !reconcile
+                    && self.track_git_repositories
+                    && matches!(event.kind, Some(PathEventKind::Rescan))
                 {
                     for repository in snapshot.git_repositories.values() {
                         let affected_by_rescan = [
@@ -5283,7 +5342,7 @@ impl BackgroundScanner {
         }
 
         if relative_paths.is_empty() && dot_git_abs_paths.is_empty() {
-            return;
+            return Ok(());
         }
 
         if !work_dirs_needing_exclude_update.is_empty() {
@@ -5326,20 +5385,42 @@ impl BackgroundScanner {
         )
         .await;
 
-        let affected_repo_roots = if !dot_git_abs_paths.is_empty() {
+        let mut affected_repo_roots = if !dot_git_abs_paths.is_empty() {
             self.update_git_repositories(dot_git_abs_paths).await
         } else {
             Vec::new()
         };
 
-        {
+        if reconcile {
+            let mut state = self.state.lock().await;
+            for (_, needs_update) in state
+                .snapshot
+                .repo_exclude_by_work_dir_abs_path
+                .values_mut()
+            {
+                *needs_update = true;
+            }
+        }
+        let mut scan_result = {
             let mut ignores_to_update = self.ignores_needing_update().await;
-            ignores_to_update.extend(affected_repo_roots);
+            ignores_to_update.append(&mut affected_repo_roots);
             let ignores_to_update = self.order_ignores(ignores_to_update).await;
             let snapshot = self.state.lock().await.snapshot.clone();
             self.update_ignore_statuses_for_paths(scan_job_tx, snapshot, ignores_to_update)
                 .await;
-            self.scan_dirs(false, scan_job_rx).await;
+            self.scan_dirs(false, scan_job_rx).await
+        };
+        if reconcile && self.track_git_repositories {
+            let (roots, reconciliation) = self.reconcile_git_markers().await;
+            scan_result = scan_result.and(reconciliation);
+            if !roots.is_empty() {
+                let (scan_job_tx, scan_job_rx) = async_channel::unbounded();
+                let snapshot = self.state.lock().await.snapshot.clone();
+                let roots = self.order_ignores(roots).await;
+                self.update_ignore_statuses_for_paths(scan_job_tx, snapshot, roots)
+                    .await;
+                scan_result = scan_result.and(self.scan_dirs(false, scan_job_rx).await);
+            }
         }
 
         {
@@ -5350,8 +5431,12 @@ impl BackgroundScanner {
                 state.scanned_dirs.remove(&entry.id);
             }
         }
-        self.send_status_update(false, SmallVec::new(), &relative_paths)
-            .await;
+        anyhow::ensure!(
+            self.send_status_update(false, SmallVec::new(), &relative_paths)
+                .await,
+            "worktree scanner disconnected"
+        );
+        scan_result
     }
 
     async fn update_global_gitignore(&self, abs_path: &Path) {
@@ -5376,7 +5461,7 @@ impl BackgroundScanner {
             vec![(abs_path, ignore_stack)],
         )
         .await;
-        self.scan_dirs(false, scan_job_rx).await;
+        self.scan_dirs(false, scan_job_rx).await.log_err();
         self.send_status_update(false, SmallVec::new(), &[]).await;
     }
 
@@ -5425,16 +5510,17 @@ impl BackgroundScanner {
         &self,
         enable_progress_updates: bool,
         scan_jobs_rx: async_channel::Receiver<ScanJob>,
-    ) {
+    ) -> Result<()> {
         if self
             .status_updates_tx
             .unbounded_send(ScanState::Started)
             .is_err()
         {
-            return;
+            anyhow::bail!("worktree scanner disconnected");
         }
 
         let progress_update_count = AtomicUsize::new(0);
+        let first_error = Mutex::new(None);
         self.executor
             .scoped_priority(Priority::Low, |scope| {
                 for _ in 0..self.executor.num_cpus() {
@@ -5479,9 +5565,10 @@ impl BackgroundScanner {
                                 // Recursively load directories from the file system.
                                 job = scan_jobs_rx.recv().fuse() => {
                                     let Ok(job) = job else { break };
-                                    if let Err(err) = self.scan_dir(&job).await
-                                        && job.path.is_empty() {
-                                            log::error!("error scanning directory {:?}: {}", job.abs_path, err);
+                                    if let Err(error) = self.scan_dir(&job).await {
+                                        first_error.lock().get_or_insert_with(|| {
+                                            error.context(format!("scanning {}", job.abs_path.display()))
+                                        });
                                         }
                                 }
                             }
@@ -5490,6 +5577,7 @@ impl BackgroundScanner {
                 }
             })
             .await;
+        first_error.into_inner().map_or(Ok(()), Err)
     }
 
     async fn send_status_update(
@@ -5615,7 +5703,8 @@ impl BackgroundScanner {
         swap_to_front(&mut child_paths, GITIGNORE);
         swap_to_front(&mut child_paths, DOT_GIT);
 
-        if let Some(path) = child_paths.first()
+        if !self.track_git_repositories
+            && let Some(path) = child_paths.first()
             && path.ends_with(DOT_GIT)
         {
             ignore_stack.repo_root = Some(job.abs_path.clone());
@@ -5641,13 +5730,17 @@ impl BackgroundScanner {
             if self.track_git_repositories {
                 if child_name == DOT_GIT {
                     let mut state = self.state.lock().await;
-                    state
+                    if state
                         .insert_git_repository(
                             child_path.clone(),
                             self.fs.as_ref(),
                             self.watcher.as_ref(),
                         )
-                        .await;
+                        .await
+                    {
+                        ignore_stack.repo_root = Some(job.abs_path.clone());
+                        ignore_stack.global_ignore_root = Some(job.abs_path.clone());
+                    }
                 } else if child_name == GITIGNORE {
                     match build_gitignore(&child_abs_path, self.fs.as_ref()).await {
                         Ok(ignore) => {
@@ -6492,6 +6585,39 @@ impl BackgroundScanner {
         affected_repo_roots
     }
 
+    async fn reconcile_git_markers(&self) -> (Vec<Arc<Path>>, Result<()>) {
+        let mut state = self.state.lock().await;
+        let mut removed = Vec::new();
+        let mut first_error = None;
+        for (&id, repository) in state.snapshot.git_repositories.iter() {
+            let marker = &repository.dot_git_abs_path;
+            match valid_git_paths(marker, self.fs.as_ref()).await {
+                Ok(Some(_)) => {}
+                Ok(None) => removed.push((id, repository.work_directory_abs_path.clone())),
+                Err(error) => {
+                    first_error
+                        .get_or_insert_with(|| error.context(format!("checking {marker:?}")));
+                }
+            }
+        }
+        let mut affected_roots = Vec::new();
+        for (id, path) in removed {
+            log::debug!("removing stale repository at {path:?}");
+            state.snapshot.git_repositories.remove(&id);
+            state
+                .snapshot
+                .repo_exclude_by_work_dir_abs_path
+                .remove(&path);
+            let root = state.snapshot.abs_path().as_ref();
+            affected_roots.push(if path.starts_with(root) {
+                path
+            } else {
+                root.into()
+            });
+        }
+        (affected_roots, first_error.map_or(Ok(()), Err))
+    }
+
     async fn progress_timer(&self, running: bool) {
         if !running {
             return futures::future::pending().await;
@@ -6573,10 +6699,10 @@ async fn discover_ancestor_git_repo(
         log::trace!("considering ancestor: {ancestor_dot_git:?}");
         // Check whether the directory or file called `.git` exists (in the
         // case of worktrees it's a file.)
-        if fs
-            .metadata(&ancestor_dot_git)
+        if let Some((_, common_dir_abs_path)) = valid_git_paths(&ancestor_dot_git, fs.as_ref())
             .await
-            .is_ok_and(|metadata| metadata.is_some())
+            .log_err()
+            .flatten()
         {
             let dot_git_abs_path = if index != 0 {
                 // We canonicalize, since the FS events use the canonicalized path.
@@ -6588,8 +6714,6 @@ async fn discover_ancestor_git_repo(
                 ancestor_dot_git.clone()
             };
             let dot_git_abs_path: Arc<Path> = dot_git_abs_path.as_path().into();
-            let (_, common_dir_abs_path) = discover_git_paths(&dot_git_abs_path, fs.as_ref()).await;
-
             let repo_exclude_abs_path = common_dir_abs_path.join(REPO_EXCLUDE);
             if let Ok(repo_exclude) =
                 build_gitignore_with_root(&repo_exclude_abs_path, ancestor, fs.as_ref()).await
@@ -7568,12 +7692,45 @@ async fn discover_root_git_paths(
     root_abs_path: &Path,
     fs: &dyn Fs,
 ) -> Option<(Arc<Path>, Arc<Path>)> {
-    let root_dot_git = root_abs_path.join(DOT_GIT);
-    if !fs.metadata(&root_dot_git).await.is_ok_and(|m| m.is_some()) {
-        return None;
+    valid_git_paths(&root_abs_path.join(DOT_GIT), fs)
+        .await
+        .log_err()
+        .flatten()
+}
+
+async fn valid_git_paths(marker: &Path, fs: &dyn Fs) -> Result<Option<(Arc<Path>, Arc<Path>)>> {
+    let Some(metadata) = fs.metadata(marker).await? else {
+        return Ok(None);
+    };
+    let marker: Arc<Path> = marker.into();
+    if !fs.is_fake() && !metadata.is_dir && parse_gitfile(&fs.load(&marker).await?).is_err() {
+        return Ok(None);
     }
-    let dot_git_path: Arc<Path> = root_dot_git.into();
-    Some(discover_git_paths(&dot_git_path, fs).await)
+    let (repository_dir, common_dir) = discover_git_paths(&marker, fs).await;
+    if !fs.is_fake() {
+        let is_file = |path: PathBuf| async move {
+            Ok::<_, anyhow::Error>(
+                fs.metadata(&path)
+                    .await?
+                    .is_some_and(|metadata| !metadata.is_dir),
+            )
+        };
+        let is_dir = |path: PathBuf| async move {
+            Ok::<_, anyhow::Error>(
+                fs.metadata(&path)
+                    .await?
+                    .is_some_and(|metadata| metadata.is_dir),
+            )
+        };
+        if !is_file(repository_dir.join("HEAD")).await?
+            || !is_dir(common_dir.join(OBJECTS_DIR)).await?
+            || !(is_dir(common_dir.join(REFS_DIR)).await?
+                || is_dir(common_dir.join(REFTABLE_DIR)).await?)
+        {
+            return Ok(None);
+        }
+    }
+    Ok(Some((repository_dir, common_dir)))
 }
 
 const DELTA_CHECKOUT_MARKER: &str = "delta/copy-baseline";
@@ -8058,6 +8215,7 @@ mod tests {
                     status_updates_tx,
                     executor: cx.background_executor().clone(),
                     scan_requests_rx: async_channel::unbounded().1,
+                    rescan_requests_rx: async_channel::bounded(1).1,
                     path_prefixes_to_scan_rx: async_channel::unbounded().1,
                     next_entry_id: tree.next_entry_id.clone(),
                     phase: BackgroundScannerPhase::Events,
