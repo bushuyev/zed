@@ -269,7 +269,7 @@ impl MergeEditor {
                     };
                     item.subscribe(window, cx);
                     item.highlight(cx);
-                    item.schedule_alignment(cx);
+                    item.schedule_alignment(window, cx);
                     item
                 });
                 workspace.active_pane().update(cx, |pane, cx| {
@@ -359,9 +359,10 @@ impl MergeEditor {
                 },
             ));
         }
-        self._subscriptions.push(cx.subscribe(
+        self._subscriptions.push(cx.subscribe_in(
             &self.buffer,
-            |this, buffer, event: &BufferEvent, cx| {
+            window,
+            |this, buffer, event: &BufferEvent, window, cx| {
                 match event {
                     BufferEvent::Operation {
                         operation: Operation::Buffer(text::Operation::Undo(operation)),
@@ -385,7 +386,7 @@ impl MergeEditor {
                             }
                         }
                     }
-                    BufferEvent::Edited { .. } => this.schedule_alignment(cx),
+                    BufferEvent::Edited { .. } => this.schedule_alignment(window, cx),
                     BufferEvent::LanguageChanged(_) => {
                         let language = buffer.read(cx).language().cloned();
                         for pane in [Pane::Ours, Pane::Theirs, Pane::Base] {
@@ -860,7 +861,7 @@ impl MergeEditor {
     fn toggle_base(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.index.stages[0].is_some() {
             self.showing_base = !self.showing_base;
-            self.schedule_alignment(cx);
+            self.schedule_alignment(window, cx);
             if matches!(self.focused, Pane::Base | Pane::Theirs) {
                 self.focus_pane(self.right(), window, cx);
             }
@@ -868,7 +869,7 @@ impl MergeEditor {
         }
     }
 
-    fn schedule_alignment(&mut self, cx: &mut Context<Self>) {
+    fn schedule_alignment(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.synchronize_scrolling {
             return;
         }
@@ -884,7 +885,7 @@ impl MergeEditor {
         let [Some(ours), Some(result), Some(theirs)] = snapshots else {
             return;
         };
-        self._alignment = Some(cx.spawn(async move |this, cx| {
+        self._alignment = Some(cx.spawn_in(window, async move |this, cx| {
             cx.background_executor()
                 .timer(std::time::Duration::from_millis(45))
                 .await;
@@ -893,7 +894,7 @@ impl MergeEditor {
                     alignment::align(&ours.text(), &result.text(), &theirs.text())
                 })
                 .await;
-            this.update(cx, |this, cx| {
+            this.update_in(cx, |this, window, cx| {
                 for (pane, padding) in panes.into_iter().zip(padding) {
                     let editor = this.editor(pane).clone();
                     let previous = std::mem::take(&mut this.padding[pane as usize]);
@@ -922,7 +923,12 @@ impl MergeEditor {
                                     height: Some(height),
                                     style: BlockStyle::Spacer,
                                     priority: 0,
-                                    render: Arc::new(|_| Empty.into_any_element()),
+                                    // Custom blocks are resized to their measured height.
+                                    render: Arc::new(|cx| {
+                                        div()
+                                            .h(cx.line_height * cx.height as f32)
+                                            .into_any_element()
+                                    }),
                                 })
                             })
                             .collect::<Vec<_>>();
@@ -931,6 +937,8 @@ impl MergeEditor {
                         editor.insert_blocks(placements, None, cx)
                     });
                 }
+                this.scroll_echo = [None; 4];
+                this.synchronize_scroll(this.focused, window, cx);
                 cx.notify();
             })
             .ok();

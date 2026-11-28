@@ -256,3 +256,22 @@ async fn test_merge_editor_undo_manual_empty_resolution(cx: &mut TestAppContext)
         assert_eq!(buffer.read(cx).text(), "");
     });
 }
+
+#[gpui::test]
+async fn test_merge_editor_aligns_display_rows(cx: &mut TestAppContext) {
+    let (_directory, workspace, repository, mut cx) = fixture(cx).await;
+    let item = open(&workspace, &repository, &mut cx).await;
+    item.update_in(&mut cx, |item, _, _| item._alignment.take().unwrap())
+        .await;
+    cx.update(|_, cx| {
+        let item = item.read(cx);
+        let [ours, result, theirs] =
+            [Pane::Ours, Pane::Result, Pane::Theirs].map(|pane| item.editor(pane).clone());
+        let display_rows = [ours, result, theirs].map(|editor| {
+            editor.update(cx, |editor, cx| {
+                editor.display_snapshot(cx).max_point().row()
+            })
+        });
+        assert_eq!(display_rows, [display_rows[1]; 3]);
+    });
+}
