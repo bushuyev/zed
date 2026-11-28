@@ -2,7 +2,7 @@
 
 | Fork | Features | Patched branch |
 | --- | --- | --- |
-| [Zed](https://github.com/bushuyev/zed) | Adds workspace-wide edit navigation across files and panes, persistent Call and Type Hierarchy result tabs, and a Change Signature command with an interactive form and a multi-file diff preview. | [`main_patched`](https://github.com/bushuyev/zed/tree/main_patched) |
+| [Zed](https://github.com/bushuyev/zed) | Adds workspace-wide edit navigation, persistent Call and Type Hierarchy tabs, and Change Signature with a multi-file preview. It also adds Project Panel filtering, manual Git refresh, and a three-way merge editor with Git operation continuation. | [`main_patched`](https://github.com/bushuyev/zed/tree/main_patched) |
 | [LLVM](https://github.com/bushuyev/llvm-project) | Implements C++ Change Signature in clangd. It updates resolved declarations, definitions, and call sites across files, including supported overloads and virtual methods. Clangd checks the proposed edits for compiler errors and can return a preview with diagnostics when **Force** is requested. | [`main_patched`](https://github.com/bushuyev/llvm-project/tree/main_patched) |
 | [rust-analyzer](https://github.com/bushuyev/rust-analyzer) | Implements Rust Change Signature for functions, methods, and supported trait methods. It updates resolved declarations, implementations, and call sites across files. | [`master_patched`](https://github.com/bushuyev/rust-analyzer/tree/master_patched) |
 | [clangd companion repository](https://github.com/bushuyev/clangd) | Holds clangd’s release infrastructure and issue tracker. The C++ refactoring implementation lives in the LLVM fork. | [`master_patched`](https://github.com/bushuyev/clangd/tree/master_patched) |
@@ -14,3 +14,9 @@ Hierarchy results use the language server’s standard LSP support. See the Hier
 Edit history reopens closed source files and tracks edits made through multibuffers. Use **Show Edit History** to filter and preview recent edits in a picker. See the Edit History section of [Finding and Navigating](docs/src/finding-navigating.md#edit-history) for shortcuts and commands.
 
 Use **Git: Refresh Status** for a stale repository or **Git: Force Reload** to reconcile local worktrees, repository discovery, and Git diff bases. See [Refreshing Git state](docs/src/git.md#refreshing-git-state).
+
+Press `?` in the Project Panel to filter file and directory names across visible worktrees, including collapsed folders. Matches stay in the tree, and the filter supports relative paths, fuzzy matching, and regular expressions. Use the arrow keys or `Ctrl+J` and `Ctrl+K` to move between matches, `Enter` to open or reveal an entry, and `Escape` to restore the original tree. See [Filter files and directories](docs/src/project-panel.md#filter-files-and-directories).
+
+Open the **three-way merge editor** from the Git Panel or Project Diff to compare Ours and Theirs with an editable Result. The panes scroll together, and **Show Base** displays the common ancestor. Resolve conflicts region by region, combine compatible line and token changes automatically, or edit the result in Vim mode. Undo and redo also restore conflict resolution state.
+
+**Mark as Resolved** saves and stages the file. After the last conflict is staged, Zed offers to continue the merge, rebase, cherry-pick, or revert in the trusted local repository. The Git Panel keeps **Continue** available after the merge editor closes, and Git can open its commit message in Zed for editing. See [Three-way merge editor](docs/src/git.md#three-way-merge-editor).
