@@ -16,6 +16,10 @@ pub struct ScrollbarSettings {
 
 #[derive(Debug, Clone, PartialEq, RegisterSetting)]
 pub struct GitPanelSettings {
+    pub merge_editor: bool,
+    pub merge_editor_apply_non_conflicting_on_open: bool,
+    pub merge_editor_auto_resolve_on_open: bool,
+    pub merge_editor_synchronize_scrolling: bool,
     pub date_style: settings::GitDateStyle,
     pub button: bool,
     pub dock: DockPosition,
@@ -61,6 +65,16 @@ impl Settings for GitPanelSettings {
     fn from_settings(content: &settings::SettingsContent) -> Self {
         let git_panel = content.git_panel.clone().unwrap();
         Self {
+            merge_editor: git_panel.merge_editor.unwrap_or(true),
+            merge_editor_apply_non_conflicting_on_open: git_panel
+                .merge_editor_apply_non_conflicting_on_open
+                .unwrap_or(true),
+            merge_editor_auto_resolve_on_open: git_panel
+                .merge_editor_auto_resolve_on_open
+                .unwrap_or(false),
+            merge_editor_synchronize_scrolling: git_panel
+                .merge_editor_synchronize_scrolling
+                .unwrap_or(true),
             date_style: git_panel.date_style.unwrap(),
             button: git_panel.button.unwrap(),
             dock: git_panel.dock.unwrap().into(),

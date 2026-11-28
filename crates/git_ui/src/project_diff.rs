@@ -790,6 +790,22 @@ impl Render for ProjectDiffToolbar {
 
         let (additions, deletions) = project_diff.read(cx).calculate_changed_lines(cx);
         let is_multibuffer_empty = project_diff.read(cx).multibuffer(cx).read(cx).is_empty();
+        let has_merge_file = project_diff
+            .read(cx)
+            .active_project_path(cx)
+            .is_some_and(|path| {
+                let project = project_diff.read(cx).project.read(cx);
+                project.is_local()
+                    && project
+                        .git_store()
+                        .read(cx)
+                        .repository_and_path_for_project_path(&path, cx)
+                        .is_some_and(|(repo, path)| {
+                            repo.read(cx)
+                                .status_for_path(&path)
+                                .is_some_and(|entry| entry.status.is_conflicted())
+                        })
+            });
 
         let stage_all_button_width = rems(5.);
 
@@ -799,6 +815,15 @@ impl Render for ProjectDiffToolbar {
             .gap_1p5()
             .flex_wrap()
             .justify_between()
+            .when(has_merge_file, |toolbar| {
+                toolbar.child(
+                    Button::new("open-merge-editor", "Open Merge Editor")
+                        .size(ButtonSize::Compact)
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.dispatch_action(&git_actions::OpenMergeEditor, window, cx);
+                        })),
+                )
+            })
             .when(!is_multibuffer_empty, |this| {
                 this.child(DiffStat::new(
                     "project-diff-stat",

@@ -2908,6 +2908,24 @@ impl GitPanel {
     }
 
     fn open_diff(&mut self, _: &menu::Confirm, window: &mut Window, cx: &mut Context<Self>) {
+        if GitPanelSettings::get_global(cx).merge_editor
+            && self.project.read(cx).git_store().read(cx).is_local()
+            && let Some((repository, path)) = self.selected_merge_file()
+        {
+            crate::merge_editor::MergeEditor::open(
+                self.workspace.clone(),
+                repository,
+                path,
+                window,
+                cx,
+            )
+            .detach_and_notify_err(self.workspace.clone(), window, cx);
+            return;
+        }
+        self.open_inline_diff(window, cx);
+    }
+
+    fn open_inline_diff(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.active_tab == GitPanelTab::History {
             self.open_selected_history_commit(window, cx);
             return;
@@ -7271,6 +7289,15 @@ impl GitPanel {
         self.active_repository.as_ref()
     }
 
+    pub(crate) fn selected_merge_file(&self) -> Option<(Entity<Repository>, RepoPath)> {
+        if self.active_tab != GitPanelTab::Changes || self.is_branch_mode() {
+            return None;
+        }
+        let entry = self.get_selected_entry()?.status_entry()?;
+        entry.status.is_conflicted().then(|| ())?;
+        Some((self.active_repository.clone()?, entry.repo_path.clone()))
+    }
+
     fn render_changes_header(
         &self,
         _window: &mut Window,
@@ -9069,6 +9096,9 @@ impl GitPanel {
         let has_tracked = !all_created;
         let plural = file_count > 1;
         let titles = EntryMenuTitles::new(file_count);
+        let merge_file = matches!(target_kind, SelectionTargetKind::File)
+            && self.project.read(cx).git_store().read(cx).is_local()
+            && self.selected_merge_file().is_some();
         ContextMenu::build(window, cx, |context_menu, _, _| {
             context_menu
                 .context(self.focus_handle.clone())
@@ -9102,7 +9132,16 @@ impl GitPanel {
                 .when(is_file_or_bulk, |context_menu| {
                     context_menu
                         .separator()
-                        .action(titles.open_diff, menu::Confirm.boxed_clone())
+                        .when(merge_file, |menu| {
+                            menu.action(
+                                "Open Merge Editor",
+                                zed_actions::git::OpenMergeEditor.boxed_clone(),
+                            )
+                        })
+                        .action(
+                            titles.open_diff,
+                            crate::merge_editor::OpenInlineDiff.boxed_clone(),
+                        )
                         .action(titles.open_file_diff, menu::SecondaryConfirm.boxed_clone())
                         .action(titles.view_file, ViewFile.boxed_clone())
                 })
@@ -10151,6 +10190,11 @@ impl Render for GitPanel {
             .on_action(cx.listener(Self::last_entry))
             .on_action(cx.listener(Self::close_panel))
             .on_action(cx.listener(Self::open_diff))
+            .on_action(cx.listener(
+                |this, _: &crate::merge_editor::OpenInlineDiff, window, cx| {
+                    this.open_inline_diff(window, cx);
+                },
+            ))
             .on_action(cx.listener(Self::open_solo_diff))
             .on_action(cx.listener(Self::view_file))
             .on_action(cx.listener(Self::view_file_history))

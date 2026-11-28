@@ -3124,6 +3124,11 @@ impl Editor {
         self.workspace.as_ref()?.0.upgrade()
     }
 
+    /// Give an embedded editor access to the workspace without serializing it as a tab.
+    pub fn attach_to_workspace_as_child(&mut self, workspace: &Workspace) {
+        self.workspace = Some((workspace.weak_handle(), None));
+    }
+
     /// Detaches a task and shows an error notification in the workspace if available,
     /// otherwise just logs the error.
     pub fn detach_and_notify_err<R, E>(

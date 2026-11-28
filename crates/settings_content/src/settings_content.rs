@@ -740,6 +740,14 @@ pub struct CallSettingsContent {
 #[with_fallible_options]
 #[derive(Clone, PartialEq, Default, Serialize, Deserialize, JsonSchema, MergeFrom, Debug)]
 pub struct GitPanelSettingsContent {
+    /// Open conflicted files in the three-way merge editor.
+    pub merge_editor: Option<bool>,
+    /// Apply unambiguous resolutions to pristine conflicts on open.
+    pub merge_editor_apply_non_conflicting_on_open: Option<bool>,
+    /// Automatically try finer-grained text merging on open.
+    pub merge_editor_auto_resolve_on_open: Option<bool>,
+    /// Synchronize scrolling in the three-way merge editor.
+    pub merge_editor_synchronize_scrolling: Option<bool>,
     /// Whether to show relative or absolute dates in commit history.
     ///
     /// Default: relative

@@ -27,6 +27,14 @@ pub(crate) struct ConflictAddon {
     buffers: HashMap<BufferId, BufferConflicts>,
 }
 
+pub(crate) struct SuppressInlineConflicts;
+
+impl editor::Addon for SuppressInlineConflicts {
+    fn to_any(&self) -> &dyn std::any::Any {
+        self
+    }
+}
+
 struct BufferConflicts {
     block_ids: Vec<(Range<Anchor>, CustomBlockId)>,
     conflict_set: Entity<ConflictSet>,
@@ -46,6 +54,7 @@ impl editor::Addon for ConflictAddon {
 pub fn register_editor(editor: &mut Editor, buffer: Entity<MultiBuffer>, cx: &mut Context<Editor>) {
     let is_singleton = editor.buffer().read(cx).is_singleton();
     if !editor.mode().is_full()
+        || editor.addon::<SuppressInlineConflicts>().is_some()
         || (!is_singleton && !editor.buffer().read(cx).all_diff_hunks_expanded())
         || editor.read_only(cx)
     {

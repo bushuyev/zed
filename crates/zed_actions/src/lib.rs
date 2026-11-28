@@ -357,6 +357,8 @@ pub mod git {
             Switch,
             /// Selects a different repository.
             SelectRepo,
+            /// Opens a conflicted Git file in the three-way merge editor.
+            OpenMergeEditor,
             /// Refreshes Git status for the active local repository.
             RefreshStatus,
             /// Rescans the local project and reloads Git status and diff bases.

@@ -268,6 +268,60 @@ Conflicting files appear in the Git Panel with a warning icon. You can also see 
 
 ### Resolving Conflicts
 
+#### Three-way merge editor
+
+Open a conflicted file from the Git Panel, use **Open Merge Editor** in Project Diff, or run {#action git::OpenMergeEditor} with the file active. The tab shows **Ours**, **Result**, and **Theirs**. **Show Base** switches the right pane to the common ancestor when Git has one. Drag the dividers to resize the panes.
+
+Ours and Theirs come from Git index stages 2 and 3. During a rebase, Ours is the rebase destination and Theirs is the commit being replayed. The central Result is the working file's editor buffer, including any edits made before opening the tab.
+
+Use **Prev Conflict** and **Next Conflict** to select a region. Accept one side, accept the base, or apply both versions in the indicated order. Use **Keep Edit** after manually editing a region and removing its markers. **Reset** restores the selected region's original text when it is safe to do so. Undo and redo also restore the region's resolution state.
+
+**Apply Non-Conflicting** accepts regions where the sides agree or where one side matches the base. **Auto Resolve** also combines compatible line changes and disjoint token edits on a single line. It can keep compatible changes while leaving an overlapping part for manual review. Review automatic results before staging.
+
+When all regions are resolved, choose **Mark as Resolved** to save and stage this file. The editor checks the working file and index and waits for Git to confirm the stages have cleared. Continue or abort the Git operation explicitly in the terminal. For inline controls, choose **Open Diff** from the Git Panel context menu.
+
+The merge editor supports local UTF-8 text files. Use Git's file-level tools for binary, symlink, submodule, and rename conflicts that need changes to multiple paths. For a modify/delete conflict, the deleted side is identified in the editor. Use Git's file-level tools to choose deletion. An external index or file change may require reopening the merge editor.
+
+The Git Panel settings also control the merge editor:
+
+```json
+{
+  "git_panel": {
+    "merge_editor": true,
+    "merge_editor_apply_non_conflicting_on_open": true,
+    "merge_editor_auto_resolve_on_open": false,
+    "merge_editor_synchronize_scrolling": true
+  }
+}
+```
+
+All merge editor actions are available from the command palette. Here is an example for your Vim keymap:
+
+```json
+[
+  {
+    "context": "MergeEditor > Editor && vim_mode == normal",
+    "bindings": {
+      "] c": "merge_editor::NextConflict",
+      "[ c": "merge_editor::PreviousConflict",
+      "] f": "merge_editor::NextConflictedFile",
+      "[ f": "merge_editor::PreviousConflictedFile",
+      "space m o": "merge_editor::AcceptOurs",
+      "space m t": "merge_editor::AcceptTheirs",
+      "space m b": "merge_editor::AcceptOursThenTheirs",
+      "space m a": "merge_editor::AcceptBase",
+      "space m s": "merge_editor::ResolveSimpleConflicts",
+      "space m r": "merge_editor::MarkAsResolved",
+      "space m h": "merge_editor::FocusOurs",
+      "space m j": "merge_editor::FocusResult",
+      "space m l": "merge_editor::FocusTheirs"
+    }
+  }
+]
+```
+
+#### Inline conflict controls
+
 Each conflict shows three buttons:
 
 - **Use [branch-name]**: Keep the changes from one branch (shows the actual branch name, like "main")

@@ -1090,6 +1090,11 @@
     "date_style": "absolute",
   },
   "git_panel": {
+    // Open conflicted files in the three-way merge editor.
+    "merge_editor": true,
+    "merge_editor_apply_non_conflicting_on_open": true,
+    "merge_editor_auto_resolve_on_open": false,
+    "merge_editor_synchronize_scrolling": true,
     // Show "relative" or "absolute" dates in commit history.
     "date_style": "relative",
     // Whether to show the git panel button in the status bar.
