@@ -2,7 +2,7 @@ use std::path::Path;
 
 use fs::RealFs;
 use git::repository::repo_path;
-use gpui::{TestAppContext, VisualTestContext};
+use gpui::{TestAppContext, UpdateGlobal as _, VisualTestContext};
 use settings::SettingsStore;
 use workspace::{AppState, MultiWorkspace};
 
@@ -45,6 +45,12 @@ async fn fixture(
     cx.update(|cx| {
         let settings = SettingsStore::test(cx);
         cx.set_global(settings);
+        project::trusted_worktrees::init(Default::default(), cx);
+        SettingsStore::update_global(cx, |store, cx| {
+            store
+                .set_user_settings(r#"{"session":{"trust_all_worktrees":true}}"#, cx)
+                .unwrap();
+        });
         theme_settings::init(theme::LoadThemes::JustBase, cx);
         crate::init(cx);
         let app_state = AppState::test(cx);
@@ -162,6 +168,17 @@ async fn test_merge_editor_shared_buffer_undo_redo_and_stage(cx: &mut TestAppCon
     })
     .await;
     item.read_with(&cx, |item, _| assert!(item.staged, "{:?}", item.message));
+    assert_eq!(
+        cx.pending_prompt().map(|(message, _)| message).as_deref(),
+        Some("All conflicts have been resolved.")
+    );
+    cx.simulate_prompt_answer("Not Now");
+    assert_eq!(
+        git(cx.executor(), root, &["log", "-1", "--pretty=%s"], 0)
+            .await
+            .trim(),
+        "main"
+    );
     assert_eq!(
         git(cx.executor(), root, &["show", ":conflict.cpp"], 0).await,
         expected

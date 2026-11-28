@@ -1653,6 +1653,13 @@ impl GitPanel {
                     | GitStoreEvent::ActiveRepositoryChanged(_) => {
                         this.schedule_update(window, cx);
                     }
+                    GitStoreEvent::RepositoryUpdated(
+                        _,
+                        RepositoryEvent::ContinuationChanged,
+                        true,
+                    ) => {
+                        cx.notify();
+                    }
                     GitStoreEvent::GlobalConfigurationUpdated => {
                         this.git_access = None;
                         this.schedule_update(window, cx);
@@ -7307,7 +7314,38 @@ impl GitPanel {
             return None;
         }
 
-        self.active_repository.as_ref()?;
+        let repository = self.active_repository.as_ref()?;
+        let repo = repository.read(cx);
+        let operation = &repo.merge.operation_status;
+        let continuation = operation.operation.kind().map(|kind| {
+            let workspace = self.workspace.clone();
+            let repository = repository.clone();
+            let expected = operation.operation.clone();
+            let tooltip = if operation.has_unmerged_entries {
+                "Resolve and stage all unmerged files before continuing."
+            } else if !repo.is_trusted() {
+                "Trust this repository before continuing the Git operation."
+            } else {
+                kind.continue_label()
+            };
+            Button::new("continue-git-operation", kind.continue_label())
+                .size(ButtonSize::Compact)
+                .disabled(
+                    operation.has_unmerged_entries
+                        || repo.is_continuing_operation()
+                        || !repo.is_trusted(),
+                )
+                .tooltip(Tooltip::text(tooltip))
+                .on_click(move |_, window, cx| {
+                    crate::merge_continuation::run(
+                        workspace.clone(),
+                        repository.clone(),
+                        expected.clone(),
+                        window,
+                        cx,
+                    );
+                })
+        });
 
         let is_branch_mode = self.is_branch_mode();
         let diff_stat_total = self.diff_stat_total;
@@ -7331,6 +7369,7 @@ impl GitPanel {
                     h_flex()
                         .gap_1()
                         .child(self.render_changes_mode_menu(cx))
+                        .children(continuation)
                         .child(
                             ButtonLike::new("diff-button")
                                 .child(

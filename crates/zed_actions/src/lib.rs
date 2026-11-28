@@ -359,6 +359,14 @@ pub mod git {
             SelectRepo,
             /// Opens a conflicted Git file in the three-way merge editor.
             OpenMergeEditor,
+            /// Continues the active Git merge after all conflicts have been staged.
+            ContinueMerge,
+            /// Continues the active Git rebase after all conflicts have been staged.
+            ContinueRebase,
+            /// Continues the active Git cherry-pick after all conflicts have been staged.
+            ContinueCherryPick,
+            /// Continues the active Git revert after all conflicts have been staged.
+            ContinueRevert,
             /// Refreshes Git status for the active local repository.
             RefreshStatus,
             /// Rescans the local project and reloads Git status and diff bases.

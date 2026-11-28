@@ -33,6 +33,7 @@ use futures::{
     future::{self, BoxFuture, Shared},
     stream::{self, FuturesOrdered, FuturesUnordered},
 };
+use git::merge::{Continuation, ContinuationEditor, MergeOperation, OperationStatus};
 use git::{
     BuildPermalinkParams, GitHostingProviderRegistry, Oid, RunHook,
     blame::Blame,
@@ -754,6 +755,7 @@ pub struct RepositoryId(pub u64);
 pub struct MergeDetails {
     pub merge_heads_by_conflicted_path: TreeMap<RepoPath, Vec<Option<SharedString>>>,
     pub message: Option<SharedString>,
+    pub operation_status: OperationStatus,
 }
 
 #[derive(Clone)]
@@ -858,6 +860,7 @@ pub struct Repository {
     // and that should be examined during the next status scan.
     paths_needing_status_update: Vec<Vec<RepoPath>>,
     pending_scan: Option<PendingRepositoryScan>,
+    continuing_operation: bool,
     job_sender: mpsc::UnboundedSender<GitJob>,
     _worker_task: Task<()>,
     active_jobs: HashMap<JobId, JobInfo>,
@@ -1030,6 +1033,7 @@ pub enum GitGraphEvent {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RepositoryEvent {
     StatusesChanged,
+    ContinuationChanged,
     HeadChanged,
     BranchListChanged,
     TagsChanged,
@@ -6845,6 +6849,7 @@ impl Repository {
             askpass_delegates: Default::default(),
             paths_needing_status_update: Default::default(),
             pending_scan: None,
+            continuing_operation: false,
             latest_askpass_id: 0,
             job_sender: mpsc::unbounded().0,
             job_id: 0,
@@ -6897,6 +6902,7 @@ impl Repository {
             pending_ops: Default::default(),
             paths_needing_status_update: Default::default(),
             pending_scan: None,
+            continuing_operation: false,
             job_sender,
             _worker_task: worker_task,
             repository_state,
@@ -8360,6 +8366,70 @@ impl Repository {
             );
             Ok(())
         })
+    }
+
+    pub fn is_continuing_operation(&self) -> bool {
+        self.continuing_operation
+    }
+
+    pub fn continue_operation(
+        &mut self,
+        expected: MergeOperation,
+        editor: ContinuationEditor,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<Continuation>> {
+        let Some(kind) = expected.kind() else {
+            return Task::ready(Err(anyhow!("No Git operation to continue.")));
+        };
+        if self.continuing_operation {
+            return Task::ready(Err(anyhow!("Git is already continuing this operation.")));
+        }
+        self.continuing_operation = true;
+        cx.emit(RepositoryEvent::ContinuationChanged);
+        let result = self.send_job(
+            "continue_git_operation",
+            Some(kind.continue_label().into()),
+            move |state, _| async move {
+                let RepositoryState::Local(state) = state else {
+                    bail!("Continuing Git operations requires a local Git repository.");
+                };
+                state
+                    .backend
+                    .continue_operation(expected, editor, state.environment)
+                    .await
+            },
+        );
+        let (sender, receiver) = oneshot::channel();
+        cx.spawn(async move |this, cx| {
+            let result = result
+                .await
+                .map_err(anyhow::Error::from)
+                .and_then(|result| result);
+            let refresh = match this.update(cx, |this, cx| this.refresh_git_state(true, cx)) {
+                Ok(refresh) => refresh.await,
+                Err(error) => Err(error),
+            };
+            this.update(cx, |this, cx| {
+                this.continuing_operation = false;
+                cx.emit(RepositoryEvent::ContinuationChanged);
+            })
+            .ok();
+            let result = match (result, refresh) {
+                (Err(error), Err(refresh_error)) => {
+                    log::error!(
+                        "Failed to refresh Git state after continuation: {refresh_error:#}"
+                    );
+                    Err(error)
+                }
+                (Ok(_), Err(error)) => {
+                    Err(error.context("Refreshing repository state after Git continuation"))
+                }
+                (result, Ok(())) => result,
+            };
+            sender.send(result).ok();
+        })
+        .detach();
+        cx.spawn(async move |_, _| receiver.await?)
     }
 
     pub fn unstage_entries(
@@ -14331,20 +14401,38 @@ async fn compute_snapshot(
         (),
     );
 
-    let (merge_details, conflicts_changed) = cx
+    let (merge_details, conflicts_changed, operation_error) = cx
         .background_spawn({
             let backend = backend.clone();
             let mut merge_details = snapshot.merge.clone();
             async move {
-                let conflicts_changed = merge_details.update(&backend, conflicted_paths).await;
-                (merge_details, conflicts_changed)
+                let operation_status = backend.operation_status();
+                let conflicts = merge_details.update(&backend, conflicted_paths);
+                let (operation_status, conflicts_changed) =
+                    futures::join!(operation_status, conflicts);
+                let mut operation_error = None;
+                match operation_status {
+                    Ok(status) => merge_details.operation_status = status,
+                    Err(error) => {
+                        merge_details.operation_status = OperationStatus::default();
+                        operation_error = Some(error.context("Checking Git operation status"));
+                    }
+                }
+                (merge_details, conflicts_changed, operation_error)
             }
         })
         .await;
+    if let Some(error) = operation_error {
+        warnings.push(format!("{error:#}"));
+    }
     log::debug!("new merge details: {merge_details:?}");
 
     let snapshot = this.update(cx, |this, cx| {
-        if reload_diffs || conflicts_changed || statuses_by_path != this.snapshot.statuses_by_path {
+        if reload_diffs
+            || conflicts_changed
+            || statuses_by_path != this.snapshot.statuses_by_path
+            || merge_details.operation_status != this.snapshot.merge.operation_status
+        {
             cx.emit(RepositoryEvent::StatusesChanged);
         }
         if stash_entries != this.snapshot.stash_entries {

@@ -5067,15 +5067,7 @@ impl BackgroundScanner {
         // Ignore these, to avoid Zed unnecessarily rescanning git metadata.
         let skipped_file_names_in_dot_git =
             [COMMIT_MESSAGE, FETCH_HEAD, ORIG_HEAD, BISECT_LOG, GC_PID];
-        let skipped_dirs_in_dot_git = [
-            FSMONITOR_DAEMON,
-            LFS_DIR,
-            OBJECTS_DIR,
-            HOOKS_DIR,
-            REBASE_MERGE_DIR,
-            REBASE_APPLY_DIR,
-            SEQUENCER_DIR,
-        ];
+        let skipped_dirs_in_dot_git = [FSMONITOR_DAEMON, LFS_DIR, OBJECTS_DIR, HOOKS_DIR];
 
         let mut dot_git_abs_paths = Vec::new();
         let mut work_dirs_needing_exclude_update = Vec::new();
@@ -5116,12 +5108,23 @@ impl BackgroundScanner {
                 }
 
                 if let Some((dot_git_abs_path, path_in_git_dir)) = dot_git_paths {
+                    let mut path_components = path_in_git_dir.iter();
+                    let sequence_directory = path_components.next().is_some_and(|directory| {
+                        [REBASE_MERGE_DIR, REBASE_APPLY_DIR, SEQUENCER_DIR]
+                            .iter()
+                            .any(|name| directory == OsStr::new(name))
+                    });
+                    let ignored_sequence_file = sequence_directory
+                        && path_components.next().is_some_and(|name| {
+                            name != OsStr::new("todo") && name != OsStr::new("rebasing")
+                        });
                     let is_ignored = skipped_file_names_in_dot_git.iter().any(|skipped| {
                         path_in_git_dir
                             .file_name()
                             .is_some_and(|file_name| file_name == OsStr::new(skipped))
-                    }) || (path_in_git_dir.starts_with(LOGS_DIR)
-                        && path_in_git_dir != Path::new(LOGS_REF_STASH))
+                    }) || ignored_sequence_file
+                        || (path_in_git_dir.starts_with(LOGS_DIR)
+                            && path_in_git_dir != Path::new(LOGS_REF_STASH))
                         || (path_in_git_dir.starts_with(INFO_DIR)
                             && path_in_git_dir != Path::new(REPO_EXCLUDE))
                         || (skipped_dirs_in_dot_git.iter().any(|skipped_git_subdir| {

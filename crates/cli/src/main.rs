@@ -70,6 +70,9 @@ struct Args {
     /// When opening a directory, waits until the created window is closed.
     #[arg(short, long)]
     wait: bool,
+    /// Used when Git is waiting for Zed to edit a commit message or sequence.
+    #[arg(long, hide = true, requires = "wait", conflicts_with = "foreground")]
+    git_editor: bool,
     /// Add files to the currently open workspace
     #[arg(short, long, overrides_with_all = ["new", "reuse", "existing", "classic"])]
     add: bool,
@@ -663,6 +666,9 @@ fn run() -> Result<()> {
         .build_global()
         .unwrap();
 
+    let (connected_sender, connected) = std::sync::mpsc::sync_channel(1);
+    let git_editor = args.git_editor;
+    let git_editor_timeout = std::time::Duration::from_secs(15);
     let sender: JoinHandle<anyhow::Result<()>> = thread::Builder::new()
         .name("CliReceiver".to_string())
         .spawn({
@@ -670,6 +676,11 @@ fn run() -> Result<()> {
             let user_data_dir_for_thread = user_data_dir.clone();
             move || {
                 let (_, handshake) = server.accept().context("Handshake after Zed spawn")?;
+                if git_editor {
+                    connected_sender
+                        .send(())
+                        .context("Git editor launcher was closed")?;
+                }
                 let (tx, rx) = (handshake.requests, handshake.responses);
 
                 #[cfg(target_os = "windows")]
@@ -697,7 +708,15 @@ fn run() -> Result<()> {
                     open_request
                 })?;
 
-                while let Ok(response) = rx.recv() {
+                loop {
+                    let response = if git_editor {
+                        rx.try_recv_timeout(git_editor_timeout)
+                            .context("Zed did not respond while Git was waiting for the editor")?
+                    } else if let Ok(response) = rx.recv() {
+                        response
+                    } else {
+                        break;
+                    };
                     match response {
                         CliResponse::Ping => {}
                         CliResponse::Stdout { message } => println!("{message}"),
@@ -747,6 +766,11 @@ fn run() -> Result<()> {
         app.run_foreground(url, user_data_dir.as_deref())?;
     } else {
         app.launch(url, user_data_dir.as_deref())?;
+        if git_editor {
+            connected
+                .recv_timeout(git_editor_timeout)
+                .context("Zed did not connect to the Git editor launcher")?;
+        }
         sender.join().unwrap()?;
         if let Some(handle) = stdin_pipe_handle {
             handle.join().unwrap()?;

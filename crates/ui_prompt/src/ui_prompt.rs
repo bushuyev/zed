@@ -41,7 +41,7 @@ fn zed_prompt_renderer(
         |cx| ZedPromptRenderer {
             _level: level,
             message: cx.new(|cx| Markdown::new(SharedString::new(message), None, None, cx)),
-            actions: actions.iter().map(|a| a.label().to_string()).collect(),
+            actions: actions.to_vec(),
             focus: cx.focus_handle(),
             active_action_id: 0,
             detail: detail
@@ -56,7 +56,7 @@ fn zed_prompt_renderer(
 pub struct ZedPromptRenderer {
     _level: PromptLevel,
     message: Entity<Markdown>,
-    actions: Vec<String>,
+    actions: Vec<PromptButton>,
     focus: FocusHandle,
     active_action_id: usize,
     detail: Option<Entity<Markdown>>,
@@ -68,7 +68,16 @@ impl ZedPromptRenderer {
     }
 
     fn cancel(&mut self, _: &menu::Cancel, _window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(ix) = self.actions.iter().position(|a| a == "Cancel") {
+        if let Some(ix) = self
+            .actions
+            .iter()
+            .position(PromptButton::is_cancel)
+            .or_else(|| {
+                self.actions
+                    .iter()
+                    .position(|action| action.label().as_ref() == "Cancel")
+            })
+        {
             cx.emit(PromptResponse(ix));
         }
     }
@@ -142,7 +151,7 @@ impl Render for ZedPromptRenderer {
                 v_flex()
                     .gap_1()
                     .children(self.actions.iter().enumerate().map(|(ix, action)| {
-                        Button::new(ix, action.clone())
+                        Button::new(ix, action.label().clone())
                             .full_width()
                             .style(ButtonStyle::Outlined)
                             .when(ix == self.active_action_id, |s| {

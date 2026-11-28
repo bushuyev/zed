@@ -702,18 +702,27 @@ impl MergeEditor {
                 repo.update(cx, Repository::refresh_statuses)
                     .await
                     .context("The file was staged, but refreshing Git status failed")?;
-                Ok::<_, anyhow::Error>(())
+                Ok::<_, anyhow::Error>(repo)
             }
             .await;
-            this.update(cx, |this, cx| {
-                this.busy = false;
-                this.message = Some(match result {
-                    Ok(()) => "File staged".into(),
-                    Err(error) => format!("{error:#}").into(),
-                });
-                cx.notify();
-            })
-            .ok();
+            let repository = result.as_ref().ok().cloned();
+            let workspace = this
+                .update(cx, |this, cx| {
+                    this.busy = false;
+                    this.message = Some(match result {
+                        Ok(_) => "File staged".into(),
+                        Err(error) => format!("{error:#}").into(),
+                    });
+                    cx.notify();
+                    this.workspace.clone()
+                })
+                .ok();
+            if let Some((repository, workspace)) = repository.zip(workspace) {
+                cx.update(|window, cx| {
+                    crate::merge_continuation::offer(workspace, repository, window, cx);
+                })
+                .ok();
+            }
         }));
         cx.notify();
     }

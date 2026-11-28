@@ -1,4 +1,5 @@
 use crate::commit::{CommitDiffObject, CommitDiffObjectKind, parse_git_diff_raw};
+use crate::merge::{Continuation, ContinuationEditor, MergeOperation, OperationStatus};
 use crate::stash::GitStash;
 use crate::status::{
     DiffTreeType, FileStatus, GitStatus, StatusCode, TrackedStatus, TreeDiff, TreeDiffStatus,
@@ -798,6 +799,19 @@ pub trait GitRepository: Send + Sync {
 
     fn merge_worktree_text(&self, _path: RepoPath) -> BoxFuture<'_, Result<Option<String>>> {
         async { anyhow::bail!("the merge editor requires a local Git repository") }.boxed()
+    }
+
+    fn operation_status(&self) -> BoxFuture<'_, Result<OperationStatus>> {
+        async { Ok(OperationStatus::default()) }.boxed()
+    }
+
+    fn continue_operation(
+        &self,
+        _expected: MergeOperation,
+        _editor: ContinuationEditor,
+        _environment: Arc<HashMap<String, String>>,
+    ) -> BoxFuture<'_, Result<Continuation>> {
+        async { bail!("Continuing Git operations requires a local Git repository.") }.boxed()
     }
 
     fn merge_file(&self, path: RepoPath) -> BoxFuture<'_, Result<crate::merge::MergeFile>> {
@@ -1687,6 +1701,35 @@ impl GitRepository for RealGitRepository {
         self.executor
             .spawn(async move {
                 crate::merge::read_optional(&working_directory?.join(path.as_std_path())).await
+            })
+            .boxed()
+    }
+
+    fn operation_status(&self) -> BoxFuture<'_, Result<OperationStatus>> {
+        let git = self.git_binary();
+        let dot_git = self.path();
+        self.executor
+            .spawn(async move { crate::merge::operation_status(&git, &dot_git).await })
+            .boxed()
+    }
+
+    fn continue_operation(
+        &self,
+        expected: MergeOperation,
+        editor: ContinuationEditor,
+        environment: Arc<HashMap<String, String>>,
+    ) -> BoxFuture<'_, Result<Continuation>> {
+        let git = self.git_binary_in_worktree();
+        let dot_git = self.path();
+        self.executor
+            .spawn(async move {
+                let git = git?;
+                anyhow::ensure!(
+                    git.is_trusted,
+                    "Trust this repository before continuing the Git operation."
+                );
+                crate::merge::continue_operation(&git, &dot_git, expected, editor, &environment)
+                    .await
             })
             .boxed()
     }
@@ -3852,6 +3895,13 @@ impl GitBinary {
     where
         S: AsRef<OsStr>,
     {
+        Ok(String::from_utf8(self.run_bytes(args).await?)?)
+    }
+
+    pub(crate) async fn run_bytes<S>(&self, args: &[S]) -> Result<Vec<u8>>
+    where
+        S: AsRef<OsStr>,
+    {
         let mut command = self.build_command(args);
         let output = command.output().await?;
         anyhow::ensure!(
@@ -3862,7 +3912,7 @@ impl GitBinary {
                 status: output.status,
             }
         );
-        Ok(String::from_utf8(output.stdout)?)
+        Ok(output.stdout)
     }
 
     pub(crate) fn build_command<S>(&self, args: &[S]) -> util::command::Command
@@ -5882,7 +5932,7 @@ mod tests {
 
     #[gpui::test]
     async fn test_merge_file_reads_real_index_stages(cx: &mut TestAppContext) {
-        use crate::merge::MergeOperation;
+        use crate::merge::{Continuation, ContinuationEditor, MergeOperation};
 
         disable_git_global_config();
         cx.executor().allow_parking();
@@ -5940,7 +5990,9 @@ mod tests {
             let repo =
                 RealGitRepository::new(&root.join(".git"), None, Some("git".into()), cx.executor())
                     .unwrap();
+            repo.set_trusted(true);
             let merge = repo.merge_file(repo_path(name)).await.unwrap();
+            assert!(repo.operation_status().await.unwrap().has_unmerged_entries);
             let (base, theirs) = match operation {
                 "add-add" => (None, Some("topic\n")),
                 "modify-delete" => (Some("base\n"), None),
@@ -5984,7 +6036,214 @@ mod tests {
                 git_command_output(&root, ["show", &format!(":{name}")]),
                 "resolution"
             );
+            let environment = Arc::new(test_commit_envs());
+            let error = repo
+                .continue_operation(
+                    after.operation.clone(),
+                    ContinuationEditor::KeepMessage,
+                    environment.clone(),
+                )
+                .await
+                .unwrap_err();
+            assert!(error.to_string().contains("unrelated.txt"), "{error:#}");
+            assert_eq!(
+                git_command_output(&root, ["show", ":unrelated.txt"]),
+                "staged separately"
+            );
+            git_command(&root, ["restore", "--staged", "unrelated.txt"]);
+
+            if operation == "rebase" {
+                let error = repo
+                    .continue_operation(
+                        after.operation.clone(),
+                        ContinuationEditor::KeepMessage,
+                        environment.clone(),
+                    )
+                    .await
+                    .unwrap_err();
+                assert!(
+                    error.to_string().contains("tracked unstaged changes"),
+                    "{error:#}"
+                );
+                assert_eq!(
+                    fs::read_to_string(root.join("unrelated.txt")).unwrap(),
+                    "staged separately\n"
+                );
+                fs::write(root.join("unrelated.txt"), "base\n").unwrap();
+            }
+
+            if operation == "modify-delete" {
+                git_command(&root, ["merge", "--abort"]);
+                assert!(matches!(
+                    repo.continue_operation(
+                        after.operation,
+                        ContinuationEditor::KeepMessage,
+                        environment
+                    )
+                    .await
+                    .unwrap(),
+                    Continuation::Changed
+                ));
+                continue;
+            }
+            let editor = if operation == "merge" && cfg!(unix) {
+                let error = repo
+                    .continue_operation(
+                        after.operation.clone(),
+                        ContinuationEditor::Command("false".into()),
+                        environment.clone(),
+                    )
+                    .await
+                    .unwrap_err();
+                assert!(error.to_string().contains("editor"), "{error:#}");
+                assert_eq!(
+                    repo.operation_status().await.unwrap().operation,
+                    after.operation
+                );
+                assert_eq!(
+                    git_command_output(&root, ["show", &format!(":{name}")]),
+                    "resolution"
+                );
+                ContinuationEditor::Command(
+                    r#"sh -c 'printf "%s\n" "Edited merge message" > "$1"' git-editor"#.into(),
+                )
+            } else {
+                ContinuationEditor::KeepMessage
+            };
+            assert!(matches!(
+                repo.continue_operation(after.operation, editor, environment)
+                    .await
+                    .unwrap(),
+                Continuation::Completed
+            ));
+            assert_eq!(
+                git_command_output(&root, ["show", "HEAD:unrelated.txt"]),
+                "base"
+            );
+            let unrelated_text = if operation == "rebase" {
+                "base\n"
+            } else {
+                "staged separately\n"
+            };
+            assert_eq!(
+                fs::read_to_string(root.join("unrelated.txt")).unwrap(),
+                unrelated_text
+            );
+            if operation == "merge" && cfg!(unix) {
+                assert_eq!(
+                    git_command_output(&root, ["log", "-1", "--pretty=%s"]),
+                    "Edited merge message"
+                );
+            }
         }
+    }
+
+    #[cfg(unix)]
+    #[gpui::test]
+    async fn test_continue_rebase_with_consecutive_conflicts_and_break(cx: &mut TestAppContext) {
+        use crate::merge::{Continuation, ContinuationEditor};
+
+        disable_git_global_config();
+        cx.executor().allow_parking();
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        git_init_repo(root);
+        let write = |path, content| fs::write(root.join(path), content).unwrap();
+        write("one", "base\n");
+        write("two", "base\n");
+        git_command(root, ["add", "."]);
+        git_command(root, ["commit", "-m", "base"]);
+        git_command(root, ["switch", "-c", "topic"]);
+        write("one", "topic one\n");
+        write("two", "topic two\n");
+        git_command(root, ["commit", "-am", "first"]);
+        write("one", "topic again\n");
+        git_command(root, ["commit", "-am", "second"]);
+        git_command(root, ["switch", "main"]);
+        write("one", "main one\n");
+        write("two", "main two\n");
+        git_command(root, ["commit", "-am", "main"]);
+        git_command(root, ["switch", "topic"]);
+        let output = untrusted_git_command(
+            Path::new("git"),
+            root,
+            cx.executor(),
+            &["rebase", "-i", "main"],
+        )
+        .envs(test_commit_envs())
+        .env(
+            "GIT_SEQUENCE_EDITOR",
+            r#"sh -c 'printf "\nbreak\n" >> "$1"' git-editor"#,
+        )
+        .output()
+        .await
+        .unwrap();
+        assert_eq!(output.status.code(), Some(1));
+        let repo =
+            RealGitRepository::new(&root.join(".git"), None, Some("git".into()), cx.executor())
+                .unwrap();
+        repo.set_trusted(true);
+        let environment = Arc::new(test_commit_envs());
+        let first = repo.operation_status().await.unwrap();
+        assert!(first.has_unmerged_entries);
+        write("one", "first resolution\n");
+        git_command(root, ["add", "one"]);
+        let error = repo
+            .continue_operation(
+                first.operation.clone(),
+                ContinuationEditor::KeepMessage,
+                environment.clone(),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("all unmerged files"),
+            "{error:#}"
+        );
+        write("two", "second resolution\n");
+        git_command(root, ["add", "two"]);
+        assert!(matches!(
+            repo.continue_operation(
+                first.operation.clone(),
+                ContinuationEditor::KeepMessage,
+                environment.clone()
+            )
+            .await
+            .unwrap(),
+            Continuation::Conflicts
+        ));
+        let second = repo.operation_status().await.unwrap();
+        assert!(second.has_unmerged_entries);
+        assert_ne!(first.operation, second.operation);
+        write("one", "final resolution\n");
+        git_command(root, ["add", "one"]);
+        assert!(matches!(
+            repo.continue_operation(
+                second.operation,
+                ContinuationEditor::KeepMessage,
+                environment.clone()
+            )
+            .await
+            .unwrap(),
+            Continuation::Paused(_)
+        ));
+        let paused = repo.operation_status().await.unwrap();
+        assert!(paused.operation.kind().is_some() && !paused.has_unmerged_entries);
+        git_command(root, ["rebase", "--continue"]);
+        assert!(matches!(
+            repo.continue_operation(
+                paused.operation,
+                ContinuationEditor::KeepMessage,
+                environment
+            )
+            .await
+            .unwrap(),
+            Continuation::Changed
+        ));
+        assert_eq!(
+            git_command_output(root, ["show", "HEAD:one"]),
+            "final resolution"
+        );
     }
 
     #[gpui::test]

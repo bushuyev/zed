@@ -278,7 +278,11 @@ Use **Prev Conflict** and **Next Conflict** to select a region. Accept one side,
 
 **Apply Non-Conflicting** accepts regions where the sides agree or where one side matches the base. **Auto Resolve** also combines compatible line changes and disjoint token edits on a single line. It can keep compatible changes while leaving an overlapping part for manual review. Review automatic results before staging.
 
-When all regions are resolved, choose **Mark as Resolved** to save and stage this file. The editor checks the working file and index and waits for Git to confirm the stages have cleared. Continue or abort the Git operation explicitly in the terminal. For inline controls, choose **Open Diff** from the Git Panel context menu.
+When all regions are resolved, choose **Mark as Resolved** to save and stage this file. The editor checks the working file and index and waits for Git to confirm the stages have cleared. After the last conflicted file is staged, Zed offers to continue the active Git operation. Choose **Not Now** to leave the operation paused. For inline controls, choose **Open Diff** from the Git Panel context menu.
+
+The Git Panel keeps the applicable **Continue** button available while a merge, rebase, cherry-pick, or revert is in progress. You can also run {#action git::ContinueMerge}, {#action git::ContinueRebase}, {#action git::ContinueCherryPick}, or {#action git::ContinueRevert} from the command palette or a custom keybinding. Continuation requires a trusted local repository. Unmerged index entries and unrelated staged paths block continuation. Git also requires tracked unstaged changes to be set aside before continuing a rebase.
+
+When Git requests a commit message, Zed opens it in an editor tab. Save your changes and close the tab to let Git proceed. Closing without modifying the message keeps Git's proposed message. Source builds use the matching `cli` binary alongside `zed` and may open the tab in a separate window. If the launcher is missing, Zed asks whether to keep Git's current message. If Git stops again, review the new conflicts or the pause reported by Git before continuing. Use Git's terminal commands to abort an operation.
 
 The merge editor supports local UTF-8 text files. Use Git's file-level tools for binary, symlink, submodule, and rename conflicts that need changes to multiple paths. For a modify/delete conflict, the deleted side is identified in the editor. Use Git's file-level tools to choose deletion. An external index or file change may require reopening the merge editor.
 
