@@ -792,6 +792,56 @@ pub trait GitRepository: Send + Sync {
     }
     fn load_blob_content(&self, oid: Oid) -> BoxFuture<'_, Result<Vec<u8>>>;
 
+    fn merge_index(&self, _path: RepoPath) -> BoxFuture<'_, Result<crate::merge::MergeIndex>> {
+        async { anyhow::bail!("the merge editor requires a local Git repository") }.boxed()
+    }
+
+    fn merge_worktree_text(&self, _path: RepoPath) -> BoxFuture<'_, Result<Option<String>>> {
+        async { anyhow::bail!("the merge editor requires a local Git repository") }.boxed()
+    }
+
+    fn merge_file(&self, path: RepoPath) -> BoxFuture<'_, Result<crate::merge::MergeFile>> {
+        async move {
+            let index = self.merge_index(path.clone()).await?;
+            anyhow::ensure!(
+                index.is_unmerged(),
+                "this file has no unmerged index entries"
+            );
+            let revisions = index
+                .stages
+                .iter()
+                .flatten()
+                .map(|entry| {
+                    anyhow::ensure!(
+                        matches!(entry.mode, 0o100644 | 0o100755),
+                        "binary links, symlinks and submodules require Git's file-level tools"
+                    );
+                    Ok(entry.oid.to_string())
+                })
+                .collect::<Result<Vec<_>>>()?;
+            let blobs = self.load_revisions(revisions).await?;
+            let mut blobs = blobs.into_iter();
+            let mut texts = [None, None, None];
+            for (text, stage) in texts.iter_mut().zip(&index.stages) {
+                if stage.is_some() {
+                    let bytes = blobs.next().flatten().context("missing Git stage blob")?;
+                    *text = Some(crate::merge::text(bytes)?);
+                }
+            }
+            let worktree_text = self.merge_worktree_text(path.clone()).await?;
+            anyhow::ensure!(
+                self.merge_index(path).await? == index,
+                "the Git index changed while loading the conflict"
+            );
+            Ok(crate::merge::MergeFile {
+                index,
+                texts,
+                worktree_text,
+            })
+        }
+        .boxed()
+    }
+
     fn set_index_text(
         &self,
         path: RepoPath,
@@ -1620,6 +1670,23 @@ impl GitRepository for RealGitRepository {
                     }
                 );
                 Ok(output.stdout)
+            })
+            .boxed()
+    }
+
+    fn merge_index(&self, path: RepoPath) -> BoxFuture<'_, Result<crate::merge::MergeIndex>> {
+        let git = self.git_binary_in_worktree();
+        let dot_git = self.path();
+        self.executor
+            .spawn(async move { crate::merge::read_index(&git?, &dot_git, &path).await })
+            .boxed()
+    }
+
+    fn merge_worktree_text(&self, path: RepoPath) -> BoxFuture<'_, Result<Option<String>>> {
+        let working_directory = self.working_directory();
+        self.executor
+            .spawn(async move {
+                crate::merge::read_optional(&working_directory?.join(path.as_std_path())).await
             })
             .boxed()
     }
@@ -5811,6 +5878,113 @@ mod tests {
 
         let message = git_command_output(repo_dir.path(), ["log", "-1", "--pretty=%B"]);
         assert_eq!(message, "Commit without verification");
+    }
+
+    #[gpui::test]
+    async fn test_merge_file_reads_real_index_stages(cx: &mut TestAppContext) {
+        use crate::merge::MergeOperation;
+
+        disable_git_global_config();
+        cx.executor().allow_parking();
+        let directory = tempfile::tempdir().unwrap();
+        for operation in [
+            "merge",
+            "rebase",
+            "cherry-pick",
+            "revert",
+            "add-add",
+            "modify-delete",
+        ] {
+            let root = directory.path().join(operation);
+            git_init_repo(&root);
+            let name = "résultat [test].txt";
+            let path = root.join(name);
+            fs::write(root.join("unrelated.txt"), "base\n").unwrap();
+            if operation != "add-add" {
+                fs::write(&path, "base\n").unwrap();
+            }
+            git_command(&root, ["add", "."]);
+            git_command(&root, ["commit", "-m", "base"]);
+            git_command(&root, ["switch", "-c", "topic"]);
+            if operation == "modify-delete" {
+                git_command(&root, ["rm", "--", name]);
+            } else {
+                fs::write(&path, "topic\n").unwrap();
+                git_command(&root, ["add", "--", name]);
+            }
+            git_command(&root, ["commit", "-m", "topic"]);
+            git_command(&root, ["switch", "main"]);
+            fs::write(&path, "main\n").unwrap();
+            git_command(&root, ["add", "--", name]);
+            git_command(&root, ["commit", "-m", "main"]);
+            let arguments: &[&str] = match operation {
+                "rebase" => {
+                    git_command(&root, ["switch", "topic"]);
+                    &["rebase", "main"]
+                }
+                "cherry-pick" => &["cherry-pick", "topic"],
+                "revert" => &["revert", "--no-edit", "topic"],
+                _ => &["merge", "--no-edit", "topic"],
+            };
+            let output = untrusted_git_command(Path::new("git"), &root, cx.executor(), arguments)
+                .envs(test_commit_envs())
+                .output()
+                .await
+                .unwrap();
+            assert_eq!(
+                output.status.code(),
+                Some(1),
+                "{operation}: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            let repo =
+                RealGitRepository::new(&root.join(".git"), None, Some("git".into()), cx.executor())
+                    .unwrap();
+            let merge = repo.merge_file(repo_path(name)).await.unwrap();
+            let (base, theirs) = match operation {
+                "add-add" => (None, Some("topic\n")),
+                "modify-delete" => (Some("base\n"), None),
+                "revert" => (Some("topic\n"), Some("base\n")),
+                _ => (Some("base\n"), Some("topic\n")),
+            };
+            assert_eq!(
+                merge.texts.each_ref().map(|text| text.as_deref()),
+                [base, Some("main\n"), theirs],
+                "{operation}"
+            );
+            assert_eq!(
+                merge.index.stages.each_ref().map(Option::is_some),
+                [base.is_some(), true, theirs.is_some()]
+            );
+            assert!(
+                match operation {
+                    "rebase" => matches!(merge.index.operation, MergeOperation::Rebase(Some(_))),
+                    "cherry-pick" => matches!(merge.index.operation, MergeOperation::CherryPick(_)),
+                    "revert" => matches!(merge.index.operation, MergeOperation::Revert(_)),
+                    _ => matches!(merge.index.operation, MergeOperation::Merge(_)),
+                },
+                "{operation}: {:?}",
+                merge.index.operation
+            );
+
+            fs::write(root.join("unrelated.txt"), "staged separately\n").unwrap();
+            git_command(&root, ["add", "unrelated.txt"]);
+            fs::write(&path, "resolution\n").unwrap();
+            repo.stage_paths(vec![repo_path(name)], Arc::default())
+                .await
+                .unwrap();
+            let after = repo.merge_index(repo_path(name)).await.unwrap();
+            assert!(!after.is_unmerged());
+            assert_ne!(after, merge.index);
+            assert_eq!(
+                git_command_output(&root, ["show", ":unrelated.txt"]),
+                "staged separately"
+            );
+            assert_eq!(
+                git_command_output(&root, ["show", &format!(":{name}")]),
+                "resolution"
+            );
+        }
     }
 
     #[gpui::test]

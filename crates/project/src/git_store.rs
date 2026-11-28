@@ -8293,6 +8293,75 @@ impl Repository {
         self.stage_or_unstage_entries(true, entries, cx)
     }
 
+    pub fn load_merge_file(
+        &mut self,
+        path: RepoPath,
+    ) -> oneshot::Receiver<Result<git::merge::MergeFile>> {
+        self.send_job("load_merge_file", None, move |state, _| async move {
+            let RepositoryState::Local(state) = state else {
+                bail!("the merge editor requires a local repository");
+            };
+            state.backend.merge_file(path).await
+        })
+    }
+
+    pub fn check_merge_file(
+        &mut self,
+        path: RepoPath,
+        expected_index: git::merge::MergeIndex,
+        expected_text: Option<String>,
+    ) -> oneshot::Receiver<Result<()>> {
+        self.send_job("check_merge_file", None, move |state, _| async move {
+            let RepositoryState::Local(state) = state else {
+                bail!("the merge editor requires a local repository");
+            };
+            anyhow::ensure!(
+                state.backend.merge_index(path.clone()).await? == expected_index,
+                "the Git conflict changed outside this merge editor"
+            );
+            anyhow::ensure!(
+                state.backend.merge_worktree_text(path).await? == expected_text,
+                "the working file changed outside this merge editor"
+            );
+            Ok(())
+        })
+    }
+
+    pub fn stage_resolved_merge(
+        &mut self,
+        path: RepoPath,
+        expected_index: git::merge::MergeIndex,
+        expected_text: String,
+    ) -> oneshot::Receiver<Result<()>> {
+        self.send_job("stage_resolved_merge", None, move |state, _| async move {
+            let RepositoryState::Local(state) = state else {
+                bail!("the merge editor requires a local repository");
+            };
+            anyhow::ensure!(
+                state.backend.merge_index(path.clone()).await? == expected_index,
+                "the Git conflict changed before it could be staged"
+            );
+            anyhow::ensure!(
+                state
+                    .backend
+                    .merge_worktree_text(path.clone())
+                    .await?
+                    .as_deref()
+                    == Some(&expected_text),
+                "the saved merge result changed before it could be staged"
+            );
+            state
+                .backend
+                .stage_paths(vec![path.clone()], state.environment)
+                .await?;
+            anyhow::ensure!(
+                !state.backend.merge_index(path).await?.is_unmerged(),
+                "Git still reports unmerged index entries for this file"
+            );
+            Ok(())
+        })
+    }
+
     pub fn unstage_entries(
         &mut self,
         entries: Vec<RepoPath>,
