@@ -5,7 +5,12 @@ use crate::{
     LanguageModelProviderState, LanguageModelRequest,
 };
 use anyhow::{Result, anyhow};
-use futures::{FutureExt, channel::mpsc, future::BoxFuture, stream::StreamExt};
+use futures::{
+    FutureExt,
+    channel::{mpsc, oneshot},
+    future::BoxFuture,
+    stream::StreamExt,
+};
 use gpui::{App, AsyncApp, Entity, Task};
 use parking_lot::Mutex;
 use std::collections::VecDeque;
@@ -26,6 +31,7 @@ struct FakeProviderState {
     pending_completions: Vec<PendingCompletion>,
     forbid_requests: bool,
     input_token_counts: VecDeque<u64>,
+    next_input_token_count_barrier: Option<oneshot::Receiver<()>>,
     input_token_count_requests: Vec<LanguageModelRequest>,
 }
 
@@ -120,7 +126,18 @@ impl LanguageModelClient for FakeLanguageModelProvider {
         }
         state.input_token_count_requests.push(request);
         let count = state.input_token_counts.pop_front();
-        async move { Ok(count) }.boxed()
+        let barrier = state.next_input_token_count_barrier.take();
+        async move {
+            if let Some(barrier) = barrier {
+                barrier.await.map_err(|error| anyhow!(error))?;
+            }
+            Ok(count)
+        }
+        .boxed()
+    }
+
+    fn input_token_count_is_exact(&self) -> bool {
+        true
     }
 }
 
@@ -183,6 +200,12 @@ impl FakeLanguageModelProvider {
 
     pub fn queue_input_token_count(&self, count: u64) {
         self.state.lock().input_token_counts.push_back(count);
+    }
+
+    pub fn pause_next_input_token_count(&self) -> oneshot::Sender<()> {
+        let (resume, barrier) = oneshot::channel();
+        self.state.lock().next_input_token_count_barrier = Some(barrier);
+        resume
     }
 
     pub fn input_token_count_requests(&self) -> Vec<LanguageModelRequest> {

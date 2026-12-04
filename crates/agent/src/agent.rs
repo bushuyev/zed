@@ -6423,6 +6423,7 @@ mod internal_tests {
             settings.auto_compact = agent_settings::AutoCompactSettings {
                 enabled: true,
                 threshold: agent_settings::AutoCompactThreshold::Percentage(0.5),
+                ..Default::default()
             };
             agent_settings::AgentSettings::override_global(settings, cx);
             thread.update(cx, |thread, cx| thread.set_model(model.clone(), cx));

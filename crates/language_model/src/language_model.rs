@@ -542,6 +542,17 @@ pub trait LanguageModelClient: 'static {
         .boxed()
     }
 
+    /// Enables preflight context management by default and supplies the current per-request
+    /// context window when it can change independently of the selected model snapshot.
+    fn preflight_context_window(&self, _model: &LanguageModel, _cx: &App) -> Option<u64> {
+        None
+    }
+
+    /// Whether a successful count represents the provider's effective formatted prompt.
+    fn input_token_count_is_exact(&self) -> bool {
+        false
+    }
+
     /// Counts request input without generating output, when supported by the provider.
     ///
     /// Counts may be estimates and differ from subsequent measured usage. Callers

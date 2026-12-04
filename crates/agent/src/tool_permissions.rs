@@ -616,6 +616,7 @@ mod tests {
             auto_compact: agent_settings::AutoCompactSettings {
                 enabled: false,
                 threshold: agent_settings::AutoCompactThreshold::DEFAULT,
+                ..Default::default()
             },
             enable_feedback: false,
             expand_edit_card: true,

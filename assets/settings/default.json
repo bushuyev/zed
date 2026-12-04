@@ -1319,6 +1319,19 @@
       //     context window (e.g. -20000 compacts once fewer than 20,000 remain).
       // 0 is not a valid threshold.
       "threshold": "90%",
+      // Null enables preflight automatically for the native llama.cpp provider.
+      "preflight_token_count": null,
+      // Null reserves one third of the window, up to 32768 tokens. This does not cap generation.
+      "generation_headroom": null,
+      // Null reserves up to 512 extra tokens, scaled for small models.
+      "safety_margin": null,
+      "max_compaction_attempts": 4,
+      "incremental_compaction": true,
+      // Null reserves and caps summary output at up to 8192 tokens, scaled for small models.
+      "compaction_max_output_tokens": null,
+      "disable_compaction_thinking": true,
+      "recover_on_context_exhaustion": true,
+      "max_recovery_attempts": 3,
     },
     // When enabled, show voting thumbs for feedback on agent edits.
     "enable_feedback": true,

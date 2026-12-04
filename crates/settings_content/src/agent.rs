@@ -212,6 +212,25 @@ pub struct AutoCompactSettingsContent {
     ///
     /// Default: "90%"
     pub threshold: Option<AutoCompactThreshold>,
+    /// Count the pending request before inference. Defaults to enabled for native llama.cpp.
+    pub preflight_token_count: Option<bool>,
+    /// Minimum free tokens before a normal request starts. This does not cap generation.
+    /// The automatic default reserves one third of the window, up to 32768 tokens.
+    pub generation_headroom: Option<u64>,
+    /// Extra context reserved for template overhead and differences in token accounting.
+    pub safety_margin: Option<u64>,
+    /// Maximum summary passes before giving up on a single pending request.
+    pub max_compaction_attempts: Option<u64>,
+    /// Allow a sequence of smaller summary requests when the full history will not fit.
+    pub incremental_compaction: Option<bool>,
+    /// Maximum tokens to generate for a summary, subject to the summary model's capacity.
+    pub compaction_max_output_tokens: Option<u64>,
+    /// Disable reasoning for managed compaction, even when it uses the thread's model.
+    pub disable_compaction_thinking: Option<bool>,
+    /// Compact and resume the current turn after a confirmed context overflow.
+    pub recover_on_context_exhaustion: Option<bool>,
+    /// Maximum consecutive recoveries without a successful tool round.
+    pub max_recovery_attempts: Option<u64>,
 }
 
 #[with_fallible_options]

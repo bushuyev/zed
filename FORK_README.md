@@ -20,3 +20,6 @@ Press `?` in the Project Panel to filter file and directory names across visible
 Open the **three-way merge editor** from the Git Panel or Project Diff to compare Ours and Theirs with an editable Result. The panes scroll together, and **Show Base** displays the common ancestor. Resolve conflicts region by region, combine compatible line and token changes automatically, or edit the result in Vim mode. Undo and redo also restore conflict resolution state.
 
 **Mark as Resolved** saves and stages the file. After the last conflict is staged, Zed offers to continue the merge, rebase, cherry-pick, or revert in the trusted local repository. The Git Panel keeps **Continue** available after the merge editor closes, and Git can open its commit message in Zed for editing. See [Three-way merge editor](docs/src/git.md#three-way-merge-editor).
+
+
+The Agent counts pending llama.cpp requests before inference, reserves room for generation, and can compact and resume after context exhaustion. It uses the same local model for normal reasoning and non-reasoning summaries. See [Preflight and recovery for llama.cpp](docs/src/ai/agent-settings.md#llama-cpp-context-recovery).

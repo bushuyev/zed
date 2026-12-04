@@ -84,6 +84,61 @@ The `threshold` value can be one of:
 
 You can compact a Zed Agent thread manually at any time by typing `/compact` in the Agent Panel message editor. For more on thread token usage and compaction behavior, see [Token Usage and Compaction](./agent-panel.md#token-usage).
 
+### Preflight and recovery for llama.cpp {#llama-cpp-context-recovery}
+
+The native llama.cpp provider counts the pending request before inference, including tool definitions and results. The server counts the formatted request through `POST /v1/chat/completions/input_tokens`. If that endpoint is unavailable, Zed uses a conservative local estimate. The effective context window is the smaller of the configured limit and the runtime per-slot capacity when the server reports it.
+
+When a pending request exceeds its budget, Zed compacts the history, rebuilds the request, and counts it again. Zed can split oversized history into complete message groups for a smaller compaction model. It keeps the original transcript and the latest user request. If an already-started response exhausts the context and the server supplies enough evidence, Zed can compact and resume the same turn without replaying completed tool calls. An ambiguous length stop still appears as **Output Limit Reached**.
+
+These options are under `agent.auto_compact`:
+
+| Setting | Default | Effect |
+| --- | --- | --- |
+| `preflight_token_count` | `null` | Enables preflight automatically for native llama.cpp. Set `true` to opt another provider in or `false` to use the historical-usage trigger. |
+| `generation_headroom` | `null` | Reserves one third of the window, up to 32,768 tokens, when omitted. This does not limit actual generation. |
+| `safety_margin` | `null` | Reserves up to 512 extra tokens, scaled for small contexts. |
+| `max_compaction_attempts` | `4` | Limits consecutive compaction attempts for a pending request. |
+| `incremental_compaction` | `true` | Allows smaller summary requests and bounded excerpts from oversized historical tool results. The full results stay in the transcript. |
+| `compaction_max_output_tokens` | `null` | Caps summary generation at a quarter of the summary model's window, up to 8,192 tokens, when omitted. |
+| `disable_compaction_thinking` | `true` | Turns reasoning off for preflight-managed compaction while leaving the thread's setting in effect for normal inference. |
+| `recover_on_context_exhaustion` | `true` | Compacts and resumes when the provider rejects the prompt for size or a length stop reaches the context boundary. |
+| `max_recovery_attempts` | `3` | Limits consecutive recoveries. Set `0` to allow zero recovery attempts. |
+
+Disabling automatic compaction also disables compact-and-resume. With preflight enabled, Zed reports oversized prompts before sending them. Manual `/compact` is still available.
+
+For a 98,304-token llama.cpp slot, this configuration keeps normal Qwen reasoning at `xhigh` and uses the same server and model without reasoning for summaries:
+
+```json [settings]
+{
+  "language_models": {
+    "llama.cpp": {
+      "api_url": "http://127.0.0.1:8080",
+      "auto_discover": true,
+      "context_window": 98304
+    }
+  },
+  "agent": {
+    "default_model": {
+      "provider": "llama.cpp",
+      "model": "qwen3.8-27b",
+      "enable_thinking": true,
+      "effort": "xhigh"
+    },
+    "compaction_model": {
+      "provider": "llama.cpp",
+      "model": "qwen3.8-27b"
+    },
+    "auto_compact": {
+      "enabled": true,
+      "threshold": "65%",
+      "generation_headroom": 32768,
+      "safety_margin": 512,
+      "compaction_max_output_tokens": 8192
+    }
+  }
+}
+```
+
 ## Compaction Model {#compaction-model}
 
 By default, context compaction (both `/compact` and auto-compaction) uses the thread's currently selected model. Set `agent.compaction_model` to use a different model:
@@ -105,7 +160,7 @@ By default, context compaction (both `/compact` and auto-compaction) uses the th
 
 **Notes:**
 
-- The configured model should have a context window at least as large as the thread's primary model for predictable behavior.
+- With preflight enabled, the compaction model can have a smaller context window. It still needs room for at least one message group and its summary.
 
 ## External Agents {#external-agents}
 

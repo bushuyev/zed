@@ -24,6 +24,7 @@ pub struct Model {
     pub name: String,
     pub display_name: Option<String>,
     pub max_tokens: u64,
+    pub runtime_context_window: Option<u64>,
     pub supports_tools: bool,
     pub supports_images: bool,
     pub supports_thinking: bool,
@@ -42,6 +43,7 @@ impl Model {
             name: name.to_owned(),
             display_name: display_name.map(ToString::to_string),
             max_tokens: max_tokens.unwrap_or(DEFAULT_CONTEXT_LENGTH),
+            runtime_context_window: None,
             supports_tools,
             supports_images,
             supports_thinking,
@@ -179,12 +181,21 @@ pub struct ChatCompletionRequest {
     pub stop: Option<Vec<String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub temperature: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reasoning_effort: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub chat_template_kwargs: Option<ChatTemplateKwargs>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub tools: Vec<ToolDefinition>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tool_choice: Option<ToolChoice>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub stream_options: Option<StreamOptions>,
+}
+
+#[derive(Serialize, Debug)]
+pub struct ChatTemplateKwargs {
+    pub enable_thinking: bool,
 }
 
 /// Asks the server to include a final `usage` chunk in the stream.
@@ -437,6 +448,95 @@ impl ModelEvent {
     }
 }
 
+fn chat_request(
+    api_url: &str,
+    api_key: Option<&str>,
+    request: &ChatCompletionRequest,
+    extra_headers: &CustomHeaders,
+    suffix: &str,
+) -> Result<HttpRequest<AsyncBody>> {
+    Ok(http::Request::builder()
+        .method(Method::POST)
+        .uri(format!("{api_url}/v1/chat/completions{suffix}"))
+        .header("Content-Type", "application/json")
+        .when_some(api_key, |builder, api_key| {
+            builder.header("Authorization", format!("Bearer {api_key}"))
+        })
+        .extra_headers(extra_headers)
+        .body(AsyncBody::from(serde_json::to_string(request)?))?)
+}
+
+pub async fn count_input_tokens(
+    client: &dyn HttpClient,
+    api_url: &str,
+    api_key: Option<&str>,
+    request: &ChatCompletionRequest,
+    extra_headers: &CustomHeaders,
+) -> Result<Option<u64>> {
+    #[derive(Deserialize)]
+    struct InputTokens {
+        input_tokens: u64,
+    }
+
+    let request = chat_request(api_url, api_key, request, extra_headers, "/input_tokens")?;
+    let mut response = client.send(request).await?;
+    let status = response.status();
+    if matches!(
+        status,
+        http::StatusCode::NOT_FOUND
+            | http::StatusCode::METHOD_NOT_ALLOWED
+            | http::StatusCode::NOT_IMPLEMENTED
+    ) {
+        return Ok(None);
+    }
+    anyhow::ensure!(
+        status.is_success(),
+        "llama.cpp token count returned {status}"
+    );
+    let mut body = Vec::new();
+    response
+        .body_mut()
+        .take(4096)
+        .read_to_end(&mut body)
+        .await?;
+    let response: InputTokens = serde_json::from_slice(&body)?;
+    Ok(Some(response.input_tokens))
+}
+
+#[derive(Debug)]
+pub struct ContextWindowExceeded {
+    pub prompt_tokens: Option<u64>,
+}
+
+impl std::fmt::Display for ContextWindowExceeded {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("The request exceeds the llama.cpp context window")
+    }
+}
+
+impl std::error::Error for ContextWindowExceeded {}
+
+#[derive(Deserialize)]
+struct CompletionErrorPayload {
+    #[serde(rename = "type")]
+    kind: Option<String>,
+    message: String,
+    n_prompt_tokens: Option<u64>,
+}
+
+impl CompletionErrorPayload {
+    fn into_error(self) -> anyhow::Error {
+        if self.kind.as_deref() == Some("exceed_context_size_error") {
+            ContextWindowExceeded {
+                prompt_tokens: self.n_prompt_tokens,
+            }
+            .into()
+        } else {
+            anyhow!(self.message)
+        }
+    }
+}
+
 pub async fn stream_chat_completion(
     client: &dyn HttpClient,
     api_url: &str,
@@ -444,46 +544,47 @@ pub async fn stream_chat_completion(
     request: ChatCompletionRequest,
     extra_headers: &CustomHeaders,
 ) -> Result<BoxStream<'static, Result<ResponseStreamEvent>>> {
-    let uri = format!("{api_url}/v1/chat/completions");
-    let request_builder = http::Request::builder()
-        .method(Method::POST)
-        .uri(uri)
-        .header("Content-Type", "application/json")
-        .when_some(api_key, |builder, api_key| {
-            builder.header("Authorization", format!("Bearer {api_key}"))
-        });
-
-    let request = request_builder
-        .extra_headers(extra_headers)
-        .body(AsyncBody::from(serde_json::to_string(&request)?))?;
+    let request = chat_request(api_url, api_key, &request, extra_headers, "")?;
     let mut response = client.send(request).await?;
     if response.status().is_success() {
         let reader = BufReader::new(response.into_body());
-        Ok(reader
-            .lines()
-            .filter_map(|line| async move {
-                match line {
-                    Ok(line) => {
-                        let line = line.strip_prefix("data: ")?;
-                        if line == "[DONE]" {
-                            None
-                        } else {
-                            match serde_json::from_str::<ResponseStreamResult>(line) {
-                                Ok(ResponseStreamResult::Ok(response)) => Some(Ok(response)),
-                                Ok(ResponseStreamResult::Err { error }) => {
-                                    Some(Err(anyhow!(error.message)))
+        Ok(
+            reader
+                .lines()
+                .take_while(|line| std::future::ready(line.as_deref().ok() != Some("data: [DONE]")))
+                .filter_map(|line| async move {
+                    match line {
+                        Ok(line) => {
+                            let line = line.strip_prefix("data: ")?;
+                            if line == "[DONE]" {
+                                None
+                            } else {
+                                match serde_json::from_str::<
+                                    ResponseStreamResult<CompletionErrorPayload>,
+                                >(line)
+                                {
+                                    Ok(ResponseStreamResult::Ok(response)) => Some(Ok(response)),
+                                    Ok(ResponseStreamResult::Err { error }) => {
+                                        Some(Err(error.into_error()))
+                                    }
+                                    Err(error) => Some(Err(anyhow!(error))),
                                 }
-                                Err(error) => Some(Err(anyhow!(error))),
                             }
                         }
+                        Err(error) => Some(Err(anyhow!(error))),
                     }
-                    Err(error) => Some(Err(anyhow!(error))),
-                }
-            })
-            .boxed())
+                })
+                .boxed(),
+        )
     } else {
         let mut body = String::new();
         response.body_mut().read_to_string(&mut body).await?;
+        if let Ok(value) = serde_json::from_str::<Value>(&body) {
+            let error = value.get("error").unwrap_or(&value);
+            if let Ok(error) = CompletionErrorPayload::deserialize(error) {
+                return Err(error.into_error());
+            }
+        }
         anyhow::bail!(
             "Failed to connect to llama.cpp API: {} {}",
             response.status(),

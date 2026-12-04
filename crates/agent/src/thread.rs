@@ -1,3 +1,5 @@
+mod context_budget;
+
 use crate::{
     ApplyCodeActionTool, AskUserTool, CodeActionStore, ContextServerRegistry, CopyPathTool,
     CreateDirectoryTool, CreateThreadTool, DbLanguageModel, DbThread, DeletePathTool,
@@ -18,14 +20,15 @@ use crate::sandboxing::{
 };
 use agent_client_protocol::v2::schema as acp_v2;
 use agent_settings::{
-    AgentProfileId, AgentProfileSettings, AgentSettings, AutoCompactThreshold, COMPACTION_PROMPT,
-    SUMMARIZE_THREAD_DETAILED_PROMPT, SUMMARIZE_THREAD_PROMPT, builtin_profiles,
+    AgentProfileId, AgentProfileSettings, AgentSettings, AutoCompactSettings, AutoCompactThreshold,
+    COMPACTION_PROMPT, SUMMARIZE_THREAD_DETAILED_PROMPT, SUMMARIZE_THREAD_PROMPT, builtin_profiles,
 };
 use anyhow::{Context as _, Result, anyhow};
 use chrono::{DateTime, Local, Utc};
 use client::UserStore;
 use cloud_api_types::Plan;
 use collections::{HashMap, HashSet, IndexMap};
+use context_budget::{ContextBudget, InputCount, count_request};
 use fs::Fs;
 use futures::{
     FutureExt,
@@ -33,7 +36,7 @@ use futures::{
     future::Shared,
     stream::FuturesUnordered,
 };
-use futures::{StreamExt, stream};
+use futures::{StreamExt, future::FusedFuture, stream};
 use gpui::{
     App, AppContext, AsyncApp, Context, Entity, EventEmitter, ReadGlobal as _, SharedString, Task,
     WeakEntity,
@@ -224,6 +227,10 @@ pub enum Message {
 #[derive(Debug, PartialEq, Serialize, Deserialize)]
 pub enum CompactionInfo {
     Summary(SharedString),
+    SummaryWithUser {
+        summary: SharedString,
+        user_message_id: Option<ClientUserMessageId>,
+    },
     ProviderNative {
         provider: LanguageModelProviderId,
         items: Vec<serde_json::Value>,
@@ -233,16 +240,18 @@ pub enum CompactionInfo {
 impl CompactionInfo {
     fn to_request(&self) -> Vec<LanguageModelRequestMessage> {
         match self {
-            Self::Summary(summary) => vec![LanguageModelRequestMessage {
-                role: Role::User,
-                content: vec![format!(
+            Self::Summary(summary) | Self::SummaryWithUser { summary, .. } => {
+                vec![LanguageModelRequestMessage {
+                    role: Role::User,
+                    content: vec![format!(
                     "The previous conversation was compacted. Use this summary as context:\n\n{}",
                     summary
                 )
                 .into()],
-                cache: false,
-                reasoning_details: None,
-            }],
+                    cache: false,
+                    reasoning_details: None,
+                }]
+            }
             Self::ProviderNative { .. } => Vec::new(),
         }
     }
@@ -281,7 +290,9 @@ impl Message {
             Message::User(message) => message.to_markdown(),
             Message::Agent(message) => message.to_markdown(),
             Message::Resume => "[resume]\n".into(),
-            Message::Compaction(CompactionInfo::Summary(summary)) => {
+            Message::Compaction(
+                CompactionInfo::Summary(summary) | CompactionInfo::SummaryWithUser { summary, .. },
+            ) => {
                 format!("## Context Compaction (Completed)\n\n{summary}\n\n")
             }
             Message::Compaction(CompactionInfo::ProviderNative { .. }) => {
@@ -1353,6 +1364,7 @@ pub struct Thread {
     /// Usage reported since the last summary. `request_token_usage` can't tell
     /// this apart from pre-summary usage within a turn.
     context_usage: Option<TokenUsage>,
+    pending_context_size: Option<(u64, u64)>,
     cumulative_token_usage: TokenUsage,
     /// The per-field maximum usage snapshot already added to
     /// `cumulative_token_usage` for the in-flight completion request. Reset at
@@ -1501,6 +1513,7 @@ impl Thread {
             request_token_usage: HashMap::default(),
             context_usage: None,
             cumulative_token_usage: TokenUsage::default(),
+            pending_context_size: None,
             current_request_token_usage: TokenUsage::default(),
             pending_compaction_telemetry: None,
             initial_project_snapshot: {
@@ -1639,7 +1652,8 @@ impl Thread {
                         format!("replay-compaction-{message_ix}").into(),
                     );
                     match info {
-                        CompactionInfo::Summary(summary) => {
+                        CompactionInfo::Summary(summary)
+                        | CompactionInfo::SummaryWithUser { summary, .. } => {
                             stream.send_context_compaction(
                                 compaction_id.clone(),
                                 acp_thread::ContextCompactionStatus::Completed,
@@ -1881,6 +1895,7 @@ impl Thread {
             request_token_usage: db_thread.request_token_usage.clone(),
             context_usage,
             cumulative_token_usage: db_thread.cumulative_token_usage,
+            pending_context_size: None,
             current_request_token_usage: TokenUsage::default(),
             pending_compaction_telemetry: None,
             initial_project_snapshot: Task::ready(db_thread.initial_project_snapshot).shared(),
@@ -2529,6 +2544,7 @@ impl Thread {
     }
 
     pub fn cancel(&mut self, cx: &mut Context<Self>) -> Task<()> {
+        self.pending_context_size = None;
         for subagent in self.running_subagents.drain(..) {
             if let Some(subagent) = subagent.upgrade() {
                 subagent
@@ -2629,6 +2645,7 @@ impl Thread {
     }
 
     fn record_request_usage(&mut self, usage: language_model::TokenUsage, cx: &mut Context<Self>) {
+        self.pending_context_size = None;
         self.context_usage = Some(usage);
         let Some(last_user_message) = self.last_user_message() else {
             return;
@@ -2696,6 +2713,15 @@ impl Thread {
     }
 
     pub fn latest_token_usage(&self) -> Option<acp_thread::TokenUsage> {
+        if let Some((input_tokens, max_tokens)) = self.pending_context_size {
+            return Some(acp_thread::TokenUsage {
+                max_tokens,
+                max_output_tokens: self.model().and_then(LanguageModel::max_output_tokens),
+                used_tokens: input_tokens,
+                input_tokens,
+                output_tokens: 0,
+            });
+        }
         let usage = self.latest_request_token_usage()?;
         let model = self.model()?;
         let input_tokens = total_input_tokens(usage);
@@ -2886,9 +2912,19 @@ impl Thread {
         };
         let compaction = target.map(|request_end_ix| {
             self.advance_prompt_id();
-            let request = self.build_compaction_request(request_end_ix, &model, cx);
+            let managed = self.preflight_capacity(&model, cx).is_some()
+                || self
+                    .model()
+                    .is_some_and(|model| self.preflight_capacity(model, cx).is_some());
+            let request =
+                (!managed).then(|| self.build_compaction_request(request_end_ix, &model, cx));
             self.current_request_token_usage = TokenUsage::default();
-            (model.clone(), request)
+            (
+                model.clone(),
+                request_end_ix,
+                request,
+                AgentSettings::get_global(cx).auto_compact,
+            )
         });
 
         if compaction.is_some() {
@@ -2906,7 +2942,7 @@ impl Thread {
             let prompt_id = self.prompt_id.clone();
             let event_stream = event_stream.clone();
             async move |this, cx| {
-                let result = if let Some((model, request)) = compaction {
+                let result = if let Some((model, _, Some(request), _)) = compaction {
                     Self::stream_compaction(
                         &this,
                         &event_stream,
@@ -2914,6 +2950,18 @@ impl Thread {
                         model,
                         request,
                         CompactionInsertion::Manual { marker_id: id },
+                        cx,
+                    )
+                    .await
+                } else if let Some((model, insertion_ix, None, settings)) = compaction {
+                    Self::stream_managed_compaction(
+                        &this,
+                        &event_stream,
+                        cancellation_rx.clone(),
+                        model,
+                        insertion_ix,
+                        Some(id),
+                        settings,
                         cx,
                     )
                     .await
@@ -2951,7 +2999,12 @@ impl Thread {
                     }
                 }
 
-                _ = this.update(cx, |this, _| this.running_turn.take());
+                _ = this.update(cx, |this, cx| {
+                    this.pending_context_size = None;
+                    this.running_turn.take();
+                    cx.emit(TokenUsageUpdated(this.latest_token_usage()));
+                    cx.notify();
+                });
             }
         });
         self.running_turn = Some(RunningTurn::new(
@@ -3102,6 +3155,11 @@ impl Thread {
     ) -> Result<()> {
         let mut attempt = 0;
         let mut intent = CompletionIntent::UserPrompt;
+        let mut previous_preflight = None::<InputCount>;
+        let mut compaction_attempts = 0;
+        let mut recoveries = 0;
+        let mut force_compaction = false;
+
         // Set when a refusal fallback occurs so subsequent iterations use the fallback model.
         let mut refusal_fallback_model: Option<LanguageModel> = None;
         loop {
@@ -3210,6 +3268,121 @@ impl Thread {
                 anyhow::Ok((model, provider, request))
             })??;
 
+            let settings = cx.update(|cx| AgentSettings::get_global(cx).auto_compact);
+            let budget = this
+                .read_with(cx, |this, cx| this.preflight_capacity(&model, cx))?
+                .map(|capacity| ContextBudget::for_completion(&model, capacity, &request, settings))
+                .transpose()?;
+            let mut input_count = None;
+            if let Some(budget) = &budget
+                && let Ok(provider) = &provider
+            {
+                let count = futures::select_biased! {
+                    _ = cancellation_rx.changed().fuse() => return Ok(()),
+                    count = count_request(provider.as_ref(), &model, &request, cx).fuse() => count,
+                };
+                if *cancellation_rx.borrow() {
+                    return Ok(());
+                }
+                input_count = Some(count);
+                this.update(cx, |this, cx| {
+                    this.pending_context_size = Some((count.tokens, budget.capacity));
+                    cx.emit(TokenUsageUpdated(this.latest_token_usage()));
+                    cx.notify();
+                })?;
+                let compact = force_compaction || count.tokens > budget.input;
+                log::debug!(
+                    "Context preflight thread={:?} model={}/{} input={} ({}) capacity={} budget={} compact={}",
+                    request.thread_id,
+                    model.provider_id(),
+                    model.telemetry_id(),
+                    count.tokens,
+                    count.source,
+                    budget.capacity,
+                    budget.input,
+                    compact,
+                );
+                if compact {
+                    let diagnostic = format!(
+                        "{} input tokens ({}) for a {}-token context with an input budget of {}. \
+                         {} tokens remain for generation. Compactions tried: {compaction_attempts}; \
+                         context recoveries: {recoveries}.",
+                        count.tokens,
+                        count.source,
+                        budget.capacity,
+                        budget.input,
+                        budget.capacity.saturating_sub(count.tokens),
+                    );
+                    anyhow::ensure!(
+                        settings.enabled,
+                        "Automatic compaction is disabled. {diagnostic}"
+                    );
+                    if let Some(previous) = previous_preflight {
+                        let minimum_reduction = (previous.tokens / 1000).max(1);
+                        anyhow::ensure!(
+                            previous.tokens.saturating_sub(count.tokens) >= minimum_reduction,
+                            "Context compaction made no meaningful progress. {diagnostic}"
+                        );
+                    }
+                    anyhow::ensure!(
+                        compaction_attempts < settings.max_compaction_attempts,
+                        "The context still exceeds its budget after compaction. {diagnostic}"
+                    );
+                    previous_preflight = Some(count);
+                    let (compaction_model, insertion_ix) = this.update(cx, |this, cx| {
+                        let compaction_model = this.compaction_model(cx)
+                            .ok_or_else(|| anyhow!(NoModelConfiguredError))?;
+                        let insertion_ix = this.managed_compaction_target()
+                            .ok_or_else(|| anyhow!(
+                                "There is no more history to summarize. Shorten the current user message, \
+                                 attachments or project instructions, or select a larger context. {diagnostic}"
+                            ))?;
+                        this.current_request_token_usage = TokenUsage::default();
+                        if this.pending_compaction_telemetry.is_none() {
+                            this.pending_compaction_telemetry =
+                                this.build_compaction_telemetry("auto", &compaction_model, cx);
+                        }
+                        anyhow::Ok((compaction_model, insertion_ix))
+                    })??;
+                    let compaction_model_name = compaction_model.telemetry_id();
+                    let result = Self::stream_managed_compaction(
+                        this,
+                        event_stream,
+                        cancellation_rx.clone(),
+                        compaction_model,
+                        insertion_ix,
+                        None,
+                        settings,
+                        cx,
+                    )
+                    .await;
+                    match result {
+                        Ok(ControlFlow::Continue(())) => {}
+                        Ok(ControlFlow::Break(())) => return Ok(()),
+                        Err(error) => {
+                            this.update(cx, |this, _| {
+                                this.emit_compaction_telemetry_outcome(
+                                    "failed",
+                                    Some(error.to_string()),
+                                );
+                            })?;
+                            return Err(error.context(format!(
+                                "Context compaction with {compaction_model_name} failed. {diagnostic}"
+                            )));
+                        }
+                    }
+                    if force_compaction {
+                        this.update(cx, |this, _| this.messages.push(Arc::new(Message::Resume)))?;
+                        force_compaction = false;
+                    }
+                    compaction_attempts += 1;
+                    continue;
+                }
+            }
+            previous_preflight = None;
+            compaction_attempts = 0;
+            let output_limit = request.effective_max_output_tokens(model.max_output_tokens());
+
             telemetry::event!(
                 "Agent Thread Completion",
                 thread_id = this.read_with(cx, |this, _| this.id.to_string())?,
@@ -3237,6 +3410,9 @@ impl Thread {
             let mut early_tool_results: Vec<(usize, LanguageModelToolResult)> = Vec::new();
             let mut cancelled = false;
             let mut refusal_error = None;
+            let mut stopped_at_length = false;
+            let mut usage_after_stop = false;
+            let mut final_usage_timeout = futures::future::Fuse::terminated();
             loop {
                 // Race between getting the first event, tool completion, and cancellation.
                 let first_event = futures::select_biased! {
@@ -3246,6 +3422,10 @@ impl Thread {
                             break;
                         }
                         continue;
+                    }
+                    _ = final_usage_timeout => {
+                        log::debug!("Model sent a length stop without trailing usage");
+                        break;
                     }
                     event = events.next().fuse() => event,
                     tool_result = futures::StreamExt::select_next_some(&mut tool_results) => {
@@ -3289,7 +3469,31 @@ impl Thread {
                     let mut batch_error = None;
 
                     for event in batch {
-                        log::trace!("Received completion event: {:?}", event);
+                        if matches!(
+                            &event,
+                            Ok(LanguageModelCompletionEvent::Stop(StopReason::MaxTokens))
+                        ) {
+                            stopped_at_length = true;
+                            if final_usage_timeout.is_terminated() {
+                                final_usage_timeout = cx
+                                    .background_executor()
+                                    .timer(Duration::from_secs(2))
+                                    .fuse();
+                            }
+                            continue;
+                        }
+                        if stopped_at_length {
+                            match &event {
+                                Ok(LanguageModelCompletionEvent::UsageUpdate(_)) => {
+                                    usage_after_stop = true
+                                }
+                                Err(_) => {
+                                    usage_after_stop = true;
+                                    continue;
+                                }
+                                _ => continue,
+                            }
+                        }
                         match event {
                             Ok(event) => {
                                 match this.handle_completion_event(
@@ -3318,6 +3522,9 @@ impl Thread {
                 })?;
 
                 tool_results.extend(batch_result.0);
+                if usage_after_stop {
+                    break;
+                }
                 if let Some(err) = batch_result.1 {
                     let is_refusal = err
                         .downcast_ref::<CompletionError>()
@@ -3411,8 +3618,10 @@ impl Thread {
             }
 
             let end_turn = tool_results.is_empty() && early_tool_results.is_empty();
+            let mut completed_tool = false;
 
             for (owning_message_ix, tool_result) in early_tool_results {
+                completed_tool |= !tool_result.is_error;
                 Self::process_tool_result(
                     this,
                     event_stream,
@@ -3424,6 +3633,7 @@ impl Thread {
                 )?;
             }
             while let Some((owning_message_ix, tool_result)) = tool_results.next().await {
+                completed_tool |= !tool_result.is_error;
                 Self::process_tool_result(
                     this,
                     event_stream,
@@ -3438,7 +3648,9 @@ impl Thread {
             this.update(cx, |this, cx| {
                 if &this.prompt_id == prompt_id {
                     this.flush_pending_message(cx);
-                    if this.title.is_none()
+                    if !stopped_at_length
+                        && error.is_none()
+                        && this.title.is_none()
                         && AgentSettings::get_global(cx).auto_generate_thread_titles
                     {
                         this.generate_title(cx);
@@ -3449,6 +3661,60 @@ impl Thread {
             if cancelled || *cancellation_rx.borrow() {
                 log::debug!("Turn cancelled by user, exiting");
                 return Ok(());
+            }
+
+            let usage = this.read_with(cx, |this, _| this.current_request_token_usage)?;
+            let rejected_for_size = matches!(
+                &error,
+                Some(LanguageModelCompletionError::ProviderRejection {
+                    category: ProviderErrorCategory::PromptTooLarge { .. },
+                    ..
+                })
+            );
+            let exhausted = budget.as_ref().is_some_and(|budget| {
+                rejected_for_size || (stopped_at_length && budget.exhausted(usage, output_limit))
+            });
+            if exhausted && let Some(budget) = &budget {
+                anyhow::ensure!(
+                    settings.enabled && settings.recover_on_context_exhaustion,
+                    "The model exhausted its {}-token context. Automatic context recovery is disabled.",
+                    budget.capacity
+                );
+                let input = input_count.map_or(total_input_tokens(usage), |count| count.tokens);
+                let source = input_count.map_or("server_usage", |count| count.source);
+                let compaction_model = this.read_with(cx, |this, cx| this.compaction_model(cx))?;
+                let compaction_model = compaction_model.as_ref().map(LanguageModel::id);
+                anyhow::ensure!(
+                    recoveries < settings.max_recovery_attempts,
+                    "Context recovery exhausted after {recoveries} attempts. Input: {input} tokens \
+                     ({source}); context: {}; generation space at start: {}; generated: {} tokens; \
+                     compaction model: {compaction_model:?}.",
+                    budget.capacity,
+                    budget.capacity.saturating_sub(input),
+                    usage.output_tokens,
+                );
+                recoveries += 1;
+                log::info!(
+                    "Context exhausted model={}/{} capacity={} input={} ({}) output={} rejected={} recovery={}",
+                    model.provider_id(),
+                    model.telemetry_id(),
+                    budget.capacity,
+                    input,
+                    source,
+                    usage.output_tokens,
+                    rejected_for_size,
+                    recoveries,
+                );
+                force_compaction = true;
+                intent = if end_turn {
+                    CompletionIntent::UserPrompt
+                } else {
+                    CompletionIntent::ToolResults
+                };
+                continue;
+            }
+            if stopped_at_length {
+                return Err(CompletionError::MaxTokens.into());
             }
 
             if let Some(error) = error {
@@ -3488,6 +3754,9 @@ impl Thread {
                 }
                 intent = CompletionIntent::ToolResults;
                 attempt = 0;
+                if completed_tool {
+                    recoveries = 0;
+                }
             }
         }
     }
@@ -3522,6 +3791,18 @@ impl Thread {
         Ok(ControlFlow::Continue(()))
     }
 
+    fn preflight_capacity(&self, model: &LanguageModel, cx: &App) -> Option<u64> {
+        let config = AgentSettings::get_global(cx).auto_compact;
+        let provider = LanguageModelRegistry::read_global(cx)
+            .provider_for_model(model)
+            .ok()?;
+        let capacity = provider.preflight_context_window(model, cx);
+        config
+            .preflight_token_count
+            .unwrap_or(capacity.is_some())
+            .then(|| capacity.unwrap_or(model.max_token_count()))
+    }
+
     async fn perform_compaction_if_needed(
         this: &WeakEntity<Self>,
         event_stream: &ThreadEventStream,
@@ -3529,6 +3810,10 @@ impl Thread {
         cx: &mut AsyncApp,
     ) -> Result<ControlFlow<()>> {
         let Some((model, request, insertion_ix)) = this.update(cx, |this, cx| {
+            let model = this.model()?;
+            if this.preflight_capacity(model, cx).is_some() {
+                return None;
+            }
             let insertion_ix = this.compaction_message_target_ix(cx)?;
             let model = this.compaction_model(cx)?;
             let request = this.build_compaction_request(insertion_ix, &model, cx);
@@ -3557,6 +3842,173 @@ impl Thread {
         .await
     }
 
+    fn managed_compaction_target(&self) -> Option<usize> {
+        let insertion_ix = self.forced_compaction_target_ix()?;
+        if matches!(&*self.messages[insertion_ix - 1], Message::User(_)) {
+            return self.forced_compaction_target_ix_before(insertion_ix - 1);
+        }
+        Some(insertion_ix)
+    }
+
+    async fn stream_managed_compaction(
+        this: &WeakEntity<Self>,
+        event_stream: &ThreadEventStream,
+        mut cancellation_rx: watch::Receiver<bool>,
+        model: LanguageModel,
+        insertion_ix: usize,
+        marker_id: Option<ClientUserMessageId>,
+        settings: AutoCompactSettings,
+        cx: &mut AsyncApp,
+    ) -> Result<ControlFlow<()>> {
+        let (provider, capacity) = cx.update(|cx| {
+            let provider = LanguageModelRegistry::read_global(cx).provider_for_model(&model)?;
+            let capacity = provider
+                .preflight_context_window(&model, cx)
+                .unwrap_or(model.max_token_count());
+            anyhow::Ok((provider, capacity))
+        })?;
+        let (budget, output_limit) = ContextBudget::for_summary(&model, capacity, settings)?;
+        let (first, protected_user, prompt_id) = this.read_with(cx, |this, _| {
+            let first = latest_compaction_message_ix_before(&this.messages, insertion_ix)
+                .map_or(0, |ix| ix + 1);
+            let user = this
+                .messages
+                .iter()
+                .rev()
+                .find_map(|message| match message.as_ref() {
+                    Message::User(user) if !user.content.is_empty() => Some(user.id.clone()),
+                    _ => None,
+                });
+            (first, user, this.prompt_id.clone())
+        })?;
+        let compaction_id = acp_thread::ContextCompactionId(Uuid::new_v4().to_string().into());
+        event_stream.send_context_compaction(
+            compaction_id.clone(),
+            acp_thread::ContextCompactionStatus::InProgress,
+        );
+
+        let result = async {
+            let mut start = first;
+            let mut end = insertion_ix;
+            let mut draft = None::<String>;
+            let mut tool_excerpt_bytes = None;
+            let mut last_error = None;
+            // Cut between thread messages. An agent message owns all results for its calls.
+            for _ in 0..24 {
+                if *cancellation_rx.borrow() {
+                    return Ok(ControlFlow::Break(()));
+                }
+                let request = this.read_with(cx, |this, cx| {
+                    if this.prompt_id != prompt_id {
+                        return None;
+                    }
+                    let mut request = this.build_compaction_request_with_policy(
+                        end, &model, Some(settings), cx,
+                    );
+                    request.max_output_tokens = Some(output_limit);
+                    if let Some(draft) = &draft {
+                        let instruction = request.messages.pop();
+                        request.messages.truncate(1);
+                        request.messages.extend(
+                            CompactionInfo::Summary(draft.clone().into()).to_request(),
+                        );
+                        for message in this.messages.get(start..end)? {
+                            request.messages.extend(message.to_request());
+                        }
+                        request.messages.extend(instruction);
+                        remove_compaction_reasoning(&mut request);
+                    }
+                    let reduced = tool_excerpt_bytes.is_none_or(|max_bytes| {
+                        bound_compaction_tool_results(&mut request, max_bytes)
+                    });
+                    Some((request, reduced))
+                })?;
+                let Some((request, reduced)) = request else {
+                    return Ok(ControlFlow::Break(()));
+                };
+                if !reduced {
+                    break;
+                }
+                let count = futures::select_biased! {
+                    _ = cancellation_rx.changed().fuse() => return Ok(ControlFlow::Break(())),
+                    count = count_request(provider.as_ref(), &model, &request, cx).fuse() => count,
+                };
+                log::debug!(
+                    "Compaction preflight model={}/{} history={}..{} input={} ({}) budget={} summary_limit={} thinking={}",
+                    model.provider_id(), model.telemetry_id(), start, end, count.tokens, count.source,
+                    budget.input, output_limit, request.thinking_allowed,
+                );
+                if count.tokens <= budget.input {
+                    let result = Self::generate_compaction_summary(
+                        this, cancellation_rx.clone(), &model,
+                        request, None, cx,
+                    ).await;
+                    match result {
+                        Ok(None) => return Ok(ControlFlow::Break(())),
+                        Ok(Some(summary)) if end == insertion_ix => {
+                            return this.update(cx, |this, cx| {
+                                if prompt_id != this.prompt_id || *cancellation_rx.borrow() {
+                                    return ControlFlow::Break(());
+                                }
+                                event_stream.send_context_compaction_update(compaction_id.clone(), &summary);
+                                this.insert_compaction(
+                                    CompactionInsertion::Managed {
+                                        insertion_ix,
+                                        marker_id,
+                                        protected_user,
+                                    },
+                                    summary,
+                                    cx,
+                                );
+                                ControlFlow::Continue(())
+                            });
+                        }
+                        Ok(Some(summary)) => {
+                            draft = Some(summary);
+                            start = end;
+                            end = insertion_ix;
+                            tool_excerpt_bytes = None;
+                            continue;
+                        }
+                        Err(error) if error.is::<InvalidCompactionSummary>() => last_error = Some(error),
+                        Err(error) if error.downcast_ref::<LanguageModelCompletionError>()
+                            .is_some_and(|error| matches!(error, LanguageModelCompletionError::ProviderRejection {
+                                category: ProviderErrorCategory::PromptTooLarge { .. }, ..
+                            })) => last_error = Some(error),
+                        Err(error) => return Err(error),
+                    }
+                } else {
+                    last_error = Some(anyhow!(
+                        "Compaction input is {} tokens ({}) and its input budget is {}",
+                        count.tokens, count.source, budget.input,
+                    ));
+                }
+
+                if !settings.incremental_compaction {
+                    break;
+                }
+                let minimum_end = (start + 1).min(insertion_ix);
+                if end > minimum_end {
+                    end = minimum_end + (end - minimum_end) / 2;
+                } else if let Some(bytes) = tool_excerpt_bytes {
+                    if bytes <= 256 {
+                        break;
+                    }
+                    tool_excerpt_bytes = Some(bytes / 2);
+                } else {
+                    tool_excerpt_bytes = Some((budget.input as usize / 4).clamp(256, 16384));
+                }
+            }
+            Err(last_error.unwrap_or_else(|| anyhow!("Compaction could not find a fitting prefix"))).context(
+                "Even the reduced compaction request could not produce a complete summary. \
+                 Try a larger compaction model or shorten the current message or attachments."
+            )
+        }.await;
+
+        Self::finish_compaction_status(event_stream, compaction_id, &result);
+        result
+    }
+
     async fn stream_compaction(
         this: &WeakEntity<Self>,
         event_stream: &ThreadEventStream,
@@ -3566,123 +4018,175 @@ impl Thread {
         insertion: CompactionInsertion,
         cx: &mut AsyncApp,
     ) -> Result<ControlFlow<()>> {
-        if *cancellation_rx.borrow() {
-            return Ok(ControlFlow::Break(()));
-        }
-
-        log::debug!("Running compaction");
         let compaction_id = acp_thread::ContextCompactionId(Uuid::new_v4().to_string().into());
         event_stream.send_context_compaction(
             compaction_id.clone(),
             acp_thread::ContextCompactionStatus::InProgress,
         );
-        let result: Result<ControlFlow<()>> = async {
-            let provider =
-                cx.update(|cx| LanguageModelRegistry::read_global(cx).provider_for_model(&model))?;
-            let stream = futures::select_biased! {
-                _ = cancellation_rx.changed().fuse() => {
-                    if *cancellation_rx.borrow() {
-                        log::debug!("Compaction cancelled before request started");
-                        return Ok(ControlFlow::Break(()));
-                    }
-                    return Ok(ControlFlow::Continue(()));
-                }
-                result = provider.stream_completion(&model, request, cx).fuse() => result,
-            };
-            let mut stream = stream?;
-
-            let mut summary = String::new();
-            loop {
-                let event = futures::select_biased! {
-                    _ = cancellation_rx.changed().fuse() => {
-                        if *cancellation_rx.borrow() {
-                            log::debug!("Compaction cancelled while summarizing");
-                            return Ok(ControlFlow::Break(()));
-                        }
-                        continue;
-                    }
-                    event = stream.next().fuse() => event,
-                };
-
-                if *cancellation_rx.borrow() {
-                    return Ok(ControlFlow::Break(()));
-                }
-                let Some(event) = event else {
-                    break;
-                };
-
-                match event? {
-                    LanguageModelCompletionEvent::Text(text) => {
-                        summary.push_str(&text);
-                        event_stream.send_context_compaction_update(compaction_id.clone(), &text);
-                    }
-                    LanguageModelCompletionEvent::UsageUpdate(usage) => {
-                        this.update(cx, |this, _cx| {
-                            this.accumulate_token_usage(usage);
-                        })?;
-                    }
-                    LanguageModelCompletionEvent::Stop(_)
-                    | LanguageModelCompletionEvent::Started
-                    | LanguageModelCompletionEvent::Queued { .. }
-                    | LanguageModelCompletionEvent::Thinking { .. }
-                    | LanguageModelCompletionEvent::RedactedThinking { .. }
-                    | LanguageModelCompletionEvent::ReasoningDetails(_)
-                    | LanguageModelCompletionEvent::InputTransformations(_)
-                    | LanguageModelCompletionEvent::ToolUse(_)
-                    | LanguageModelCompletionEvent::ToolUseJsonParseError { .. }
-                    | LanguageModelCompletionEvent::StartMessage { .. }
-                    | LanguageModelCompletionEvent::Compaction(_) => {}
-                }
-            }
-
-            if *cancellation_rx.borrow() {
-                log::debug!("Compaction cancelled after summarizing");
+        let result = async {
+            let Some(summary) = Self::generate_compaction_summary(
+                this,
+                cancellation_rx.clone(),
+                &model,
+                request,
+                Some((&compaction_id, event_stream)),
+                cx,
+            )
+            .await?
+            else {
                 return Ok(ControlFlow::Break(()));
-            }
-
-            let summary = summary.trim().to_string();
-            if summary.is_empty() {
-                log::warn!("Compaction produced an empty summary");
-                return Err(anyhow::anyhow!("Compaction produced an empty summary"));
-            }
-
-            log::debug!("Compaction succeeded:\n{summary}");
-            event_stream.update_context_compaction_status(
-                compaction_id.clone(),
-                acp_thread::ContextCompactionStatus::Completed,
-            );
-
+            };
             this.update(cx, |this, cx| {
-                let compaction =
-                    Arc::new(Message::Compaction(CompactionInfo::Summary(summary.into())));
-                match insertion {
-                    CompactionInsertion::Auto { insertion_ix } => {
-                        if insertion_ix <= this.messages.len() {
-                            this.messages.insert(insertion_ix, compaction);
-                        } else {
-                            this.messages.push(compaction);
-                        }
-                    }
-                    CompactionInsertion::Manual { marker_id } => {
-                        this.upsert_user_message(marker_id, Arc::from([]), cx);
-                        this.messages.push(compaction);
-                    }
+                if *cancellation_rx.borrow() {
+                    return ControlFlow::Break(());
                 }
-                this.context_usage = None;
-                cx.notify();
-            })?;
-
-            Ok(ControlFlow::Continue(()))
+                this.insert_compaction(insertion, summary, cx);
+                ControlFlow::Continue(())
+            })
         }
         .await;
 
-        if result.is_err() {
-            event_stream.update_context_compaction_status(
-                compaction_id,
-                acp_thread::ContextCompactionStatus::Failed,
-            );
-        }
+        Self::finish_compaction_status(event_stream, compaction_id, &result);
         result
+    }
+
+    fn finish_compaction_status(
+        event_stream: &ThreadEventStream,
+        compaction_id: acp_thread::ContextCompactionId,
+        result: &Result<ControlFlow<()>>,
+    ) {
+        let status = match result {
+            Ok(ControlFlow::Continue(())) => acp_thread::ContextCompactionStatus::Completed,
+            _ => acp_thread::ContextCompactionStatus::Failed,
+        };
+        event_stream.update_context_compaction_status(compaction_id, status);
+    }
+
+    async fn generate_compaction_summary(
+        this: &WeakEntity<Self>,
+        mut cancellation_rx: watch::Receiver<bool>,
+        model: &LanguageModel,
+        request: LanguageModelRequest,
+        live_updates: Option<(&acp_thread::ContextCompactionId, &ThreadEventStream)>,
+        cx: &mut AsyncApp,
+    ) -> Result<Option<String>> {
+        if *cancellation_rx.borrow() {
+            return Ok(None);
+        }
+        let provider =
+            cx.update(|cx| LanguageModelRegistry::read_global(cx).provider_for_model(model))?;
+        this.update(cx, |this, _| {
+            this.current_request_token_usage = TokenUsage::default()
+        })?;
+        let mut stream = futures::select_biased! {
+            _ = cancellation_rx.changed().fuse() => return Ok(None),
+            result = provider.stream_completion(model, request, cx).fuse() => result?,
+        };
+
+        let mut summary = String::new();
+        let mut incomplete = false;
+        let mut stopped = false;
+        let mut usage_timeout = futures::future::Fuse::terminated();
+        loop {
+            let event = futures::select_biased! {
+                _ = cancellation_rx.changed().fuse() => return Ok(None),
+                _ = usage_timeout => break,
+                event = stream.next().fuse() => event,
+            };
+            let Some(event) = event else {
+                break;
+            };
+            match event? {
+                LanguageModelCompletionEvent::Text(text) if !stopped => {
+                    summary.push_str(&text);
+                    if let Some((id, event_stream)) = live_updates {
+                        event_stream.send_context_compaction_update(id.clone(), &text);
+                    }
+                }
+                LanguageModelCompletionEvent::UsageUpdate(usage) => {
+                    this.update(cx, |this, _| this.accumulate_token_usage(usage))?;
+                    if stopped {
+                        break;
+                    }
+                }
+                LanguageModelCompletionEvent::Stop(reason) if !stopped => {
+                    stopped = true;
+                    incomplete = matches!(reason, StopReason::MaxTokens | StopReason::Refusal(_));
+                    usage_timeout = cx
+                        .background_executor()
+                        .timer(Duration::from_secs(2))
+                        .fuse();
+                }
+                _ => {}
+            }
+        }
+
+        let summary = summary.trim();
+        if incomplete {
+            return Err(InvalidCompactionSummary::Incomplete.into());
+        }
+        if summary.is_empty() {
+            return Err(InvalidCompactionSummary::Empty.into());
+        }
+        Ok(Some(summary.to_owned()))
+    }
+
+    fn insert_compaction(
+        &mut self,
+        insertion: CompactionInsertion,
+        summary: String,
+        cx: &mut Context<Self>,
+    ) {
+        let managed = matches!(&insertion, CompactionInsertion::Managed { .. });
+        let summary: SharedString = summary.into();
+        let (index, info) = match insertion {
+            CompactionInsertion::Auto { insertion_ix } => {
+                (insertion_ix, CompactionInfo::Summary(summary))
+            }
+            CompactionInsertion::Manual { marker_id } => {
+                self.upsert_user_message(marker_id, Arc::from([]), cx);
+                (self.messages.len(), CompactionInfo::Summary(summary))
+            }
+            CompactionInsertion::Managed {
+                insertion_ix,
+                marker_id,
+                protected_user,
+            } => {
+                let user_message_id = protected_user.filter(|protected| {
+                    self.messages[..insertion_ix.min(self.messages.len())].iter().any(|message| {
+                        matches!(message.as_ref(), Message::User(user) if &user.id == protected)
+                    })
+                });
+                let index = if let Some(marker_id) = marker_id {
+                    let insert_after_marker = insertion_ix == self.messages.len();
+                    self.upsert_user_message(marker_id, Arc::from([]), cx);
+                    if insert_after_marker {
+                        self.messages.len()
+                    } else {
+                        insertion_ix
+                    }
+                } else {
+                    insertion_ix
+                };
+                (
+                    index,
+                    CompactionInfo::SummaryWithUser {
+                        summary,
+                        user_message_id,
+                    },
+                )
+            }
+        };
+        self.messages.insert(
+            index.min(self.messages.len()),
+            Arc::new(Message::Compaction(info)),
+        );
+        self.context_usage = None;
+        self.pending_context_size = None;
+        if managed {
+            cx.emit(TokenUsageUpdated(None));
+        }
+        cx.notify();
     }
 
     fn process_tool_result(
@@ -4733,10 +5237,11 @@ impl Thread {
 
     pub(crate) fn auto_compaction_enabled(&self, cx: &App) -> bool {
         AgentSettings::get_global(cx).auto_compact.enabled
-            && self.input_token_capacity().is_some_and(|max_input_tokens| {
-                // Models with a small context window don't leave enough headroom for a
-                // compaction pass; the UI warns the user about the token limit instead.
-                max_input_tokens >= MIN_COMPACTION_CONTEXT_WINDOW
+            && self.model().is_some_and(|model| {
+                self.preflight_capacity(model, cx).is_some()
+                    || self.input_token_capacity().is_some_and(|max_input_tokens| {
+                        max_input_tokens >= MIN_COMPACTION_CONTEXT_WINDOW
+                    })
             })
     }
 
@@ -4920,10 +5425,21 @@ impl Thread {
         model: &LanguageModel,
         cx: &App,
     ) -> LanguageModelRequest {
+        self.build_compaction_request_with_policy(insertion_ix, model, None, cx)
+    }
+
+    fn build_compaction_request_with_policy(
+        &self,
+        insertion_ix: usize,
+        model: &LanguageModel,
+        policy: Option<AutoCompactSettings>,
+        cx: &App,
+    ) -> LanguageModelRequest {
         let uses_thread_model = self.model().is_some_and(|thread_model| {
             thread_model.provider_id == model.provider_id && thread_model.id == model.id
         });
-        let preserves_request_prefix = uses_thread_model
+        let preserves_request_prefix = policy.is_none()
+            && uses_thread_model
             && model.prompt_compaction_strategy()
                 == PromptCompactionStrategy::PreserveRequestPrefix;
         let enabled_tools = if preserves_request_prefix
@@ -4939,7 +5455,15 @@ impl Thread {
         // Keeping the tool definitions preserves the cached prefix, but
         // compaction can't execute or retain tool calls.
         let tool_choice = (!tools.is_empty()).then_some(LanguageModelToolChoice::None);
-        let (thinking_allowed, thinking_effort) = if preserves_request_prefix {
+        let (thinking_allowed, thinking_effort) = if let Some(policy) = policy {
+            if policy.disable_compaction_thinking {
+                (false, None)
+            } else if uses_thread_model {
+                (self.thinking_enabled, self.thinking_effort.clone())
+            } else {
+                (true, None)
+            }
+        } else if preserves_request_prefix {
             (
                 self.thinking_enabled || !model.supports_disabling_thinking(),
                 self.thinking_effort.clone(),
@@ -4969,9 +5493,31 @@ impl Thread {
             max_output_tokens: None,
         };
 
+        if policy.is_some() {
+            for message in &mut request.messages {
+                message.reasoning_details = None;
+                message.content.retain(|part| {
+                    !matches!(
+                        part,
+                        MessageContent::Thinking { .. } | MessageContent::RedactedThinking(_)
+                    )
+                });
+            }
+            request
+                .messages
+                .retain(|message| !message.content.is_empty());
+        }
+
+        if policy.is_some() {
+            remove_compaction_reasoning(&mut request);
+        }
         request.messages.push(LanguageModelRequestMessage {
             role: Role::User,
-            content: vec![COMPACTION_PROMPT.into()],
+            content: vec![if policy.is_some() {
+                format!("{COMPACTION_PROMPT}\n\nRetain user constraints, files changed, completed tool calls and their results, build and test outcomes, running jobs, and the next step. Distinguish work that actually ran from proposals. Keep paths and command references instead of copying source files.")
+            } else {
+                COMPACTION_PROMPT.to_owned()
+            }.into()],
             cache: false,
             reasoning_details: None,
         });
@@ -5302,7 +5848,61 @@ fn take_text_within_byte_budget(text: String, remaining_bytes: &mut usize) -> Op
 
 /// Describes where a streamed compaction summary should land in the thread
 /// once it completes successfully.
+#[derive(Debug, thiserror::Error)]
+enum InvalidCompactionSummary {
+    #[error("Compaction produced an empty summary")]
+    Empty,
+    #[error("Compaction generation stopped before producing a complete summary")]
+    Incomplete,
+}
+
+fn remove_compaction_reasoning(request: &mut LanguageModelRequest) {
+    for message in &mut request.messages {
+        message.reasoning_details = None;
+        message.content.retain(|part| {
+            !matches!(
+                part,
+                MessageContent::Thinking { .. } | MessageContent::RedactedThinking(_)
+            )
+        });
+    }
+    request
+        .messages
+        .retain(|message| !message.content.is_empty());
+}
+
+fn bound_compaction_tool_results(request: &mut LanguageModelRequest, max_bytes: usize) -> bool {
+    let mut reduced = false;
+    for message in &mut request.messages {
+        for part in &mut message.content {
+            let MessageContent::ToolResult(result) = part else {
+                continue;
+            };
+            for part in &mut result.content {
+                if let LanguageModelToolResultContent::Text(text) = part
+                    && text.len() > max_bytes
+                {
+                    let head = text.floor_char_boundary(max_bytes / 2);
+                    let tail = text.ceil_char_boundary(text.len() - max_bytes / 2);
+                    let omitted = tail - head;
+                    reduced = true;
+                    *text = format!(
+                        "{}\n[{} bytes omitted from {} output. The original is retained in the thread transcript.]\n{}",
+                        &text[..head], omitted, result.tool_name, &text[tail..],
+                    ).into();
+                }
+            }
+        }
+    }
+    reduced
+}
+
 enum CompactionInsertion {
+    Managed {
+        insertion_ix: usize,
+        marker_id: Option<ClientUserMessageId>,
+        protected_user: Option<ClientUserMessageId>,
+    },
     /// Automatic compaction inserts the summary at an index computed up front
     /// (which may be before a trailing not-yet-answered user message).
     Auto { insertion_ix: usize },
@@ -5385,14 +5985,31 @@ fn extend_request_history_until(
         return;
     };
 
-    if matches!(
-        &*messages[compaction_ix],
-        Message::Compaction(CompactionInfo::Summary(_))
-    ) {
-        request_messages.extend(retained_user_request_messages_before(
-            messages,
-            compaction_ix,
-        ));
+    match &*messages[compaction_ix] {
+        Message::Compaction(CompactionInfo::Summary(_)) => {
+            request_messages.extend(retained_user_request_messages_before(
+                messages,
+                compaction_ix,
+            ));
+        }
+        Message::Compaction(CompactionInfo::SummaryWithUser {
+            user_message_id, ..
+        }) => {
+            if let Some(user) =
+                messages[..compaction_ix]
+                    .iter()
+                    .rev()
+                    .find_map(|message| match message.as_ref() {
+                        Message::User(user) if Some(&user.id) == user_message_id.as_ref() => {
+                            Some(user)
+                        }
+                        _ => None,
+                    })
+            {
+                request_messages.push(user.to_request());
+            }
+        }
+        _ => {}
     }
 
     for message in &messages[compaction_ix..end_ix] {
@@ -7630,6 +8247,405 @@ mod tests {
         );
     }
 
+    fn configure_preflight_for_test(
+        thread: &Entity<Thread>,
+        fake: &FakeLanguageModelProvider,
+        cx: &mut TestAppContext,
+    ) -> LanguageModel {
+        fake.update_model("fake", |model| {
+            model.max_token_count = 98_304;
+            model.max_input_tokens = 98_304;
+            model.max_output_tokens = None;
+        });
+        let model = fake.model("fake");
+        cx.update(|cx| {
+            let mut settings = AgentSettings::get_global(cx).clone();
+            settings.auto_generate_thread_titles = false;
+            settings.auto_compact = AutoCompactSettings {
+                preflight_token_count: Some(true),
+                threshold: AutoCompactThreshold::Percentage(0.65),
+                generation_headroom: Some(32_768),
+                ..Default::default()
+            };
+            AgentSettings::override_global(settings, cx);
+            thread.update(cx, |thread, cx| {
+                thread.set_model(model.clone(), cx);
+                thread.set_thinking_enabled(true, cx);
+                thread.set_thinking_effort(Some("xhigh".to_string()), cx);
+            });
+        });
+        model
+    }
+
+    #[gpui::test]
+    async fn test_preflight_compacts_pending_prompt_despite_low_previous_usage(
+        cx: &mut TestAppContext,
+    ) {
+        let (thread, _stream, fake) = setup_thread_for_test(cx).await;
+        let model = configure_preflight_for_test(&thread, &fake, cx);
+        for count in [94_427, 28_000, 18_421] {
+            fake.queue_input_token_count(count);
+        }
+        let latest_user = ClientUserMessageId::new();
+        let _events = thread
+            .update(cx, |thread, cx| {
+                let old_user = ClientUserMessageId::new();
+                thread
+                    .messages
+                    .push(user_text_message(old_user.clone(), "old request"));
+                thread.messages.push(agent_text_message("old response"));
+                insert_request_token_usage(
+                    thread,
+                    old_user,
+                    TokenUsage {
+                        input_tokens: 40_000,
+                        ..Default::default()
+                    },
+                );
+                thread.send(latest_user.clone(), vec!["Keep my exact instructions"], cx)
+            })
+            .unwrap();
+        cx.run_until_parked();
+
+        let pending = fake.pending_completions();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(
+            pending[0].intent,
+            Some(CompletionIntent::ThreadContextSummarization)
+        );
+        assert_eq!(pending[0].max_output_tokens, Some(8192));
+        assert!(!pending[0].thinking_allowed);
+        assert_eq!(pending[0].thinking_effort, None);
+        finish_compaction(&fake, &model, "The old request was completed", cx);
+
+        let pending = fake.pending_completions();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].intent, Some(CompletionIntent::UserPrompt));
+        assert_eq!(pending[0].max_output_tokens, None);
+        assert!(pending[0].thinking_allowed);
+        assert_eq!(pending[0].thinking_effort.as_deref(), Some("xhigh"));
+        assert_eq!(fake.input_token_count_requests().len(), 3);
+        assert_eq!(fake.input_token_count_requests()[2], pending[0]);
+        thread.read_with(cx, |thread, _| {
+            assert_eq!(thread.last_user_message_id(), Some(latest_user));
+            assert_eq!(thread.latest_token_usage().unwrap().input_tokens, 18_421);
+            assert!(thread.to_markdown().contains("old response"));
+        });
+        fake.end_last(&model);
+        cx.run_until_parked();
+    }
+
+    #[gpui::test]
+    async fn test_preflight_large_tool_result_is_not_replayed(cx: &mut TestAppContext) {
+        let (thread, _stream, fake) = setup_thread_for_test(cx).await;
+        let model = configure_preflight_for_test(&thread, &fake, cx);
+        enable_echo_tool(&thread, cx);
+        for count in [24_000, 70_000, 35_000, 20_000] {
+            fake.queue_input_token_count(count);
+        }
+        let _events = thread
+            .update(cx, |thread, cx| {
+                thread.send(
+                    ClientUserMessageId::new(),
+                    vec!["Run the tool exactly once"],
+                    cx,
+                )
+            })
+            .unwrap();
+        cx.run_until_parked();
+        finish_tool_round(&fake, &model, Some(40_000), cx);
+        let pending = fake.pending_completions();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(
+            pending[0].intent,
+            Some(CompletionIntent::ThreadContextSummarization)
+        );
+        assert!(pending[0].messages.iter().flat_map(|message| &message.content).any(|part| {
+            matches!(part, MessageContent::ToolResult(result) if result.tool_use_id == "echo".into())
+        }));
+        finish_compaction(
+            &fake,
+            &model,
+            "The echo tool completed and returned tool output",
+            cx,
+        );
+        let request = fake.pending_completions().pop().unwrap();
+        assert_eq!(request.intent, Some(CompletionIntent::ToolResults));
+        assert!(request.messages.iter().flat_map(|message| &message.content).any(|part| {
+            matches!(part, MessageContent::Text(text) if text == "Run the tool exactly once")
+        }));
+        let persisted = thread.read_with(cx, |thread, _| {
+            serde_json::to_string(&thread.messages).unwrap()
+        });
+        let restored: Vec<Arc<Message>> = serde_json::from_str(&persisted).unwrap();
+        let mut active = Vec::new();
+        extend_request_history_until(&restored, &mut active, restored.len());
+        assert!(active.iter().flat_map(|message| &message.content).any(|part| {
+            matches!(part, MessageContent::Text(text) if text == "Run the tool exactly once")
+        }));
+        assert_eq!(
+            restored
+                .iter()
+                .filter_map(|message| message.as_agent_message())
+                .map(|message| message.tool_results.len())
+                .sum::<usize>(),
+            1
+        );
+        fake.end_last(&model);
+        cx.run_until_parked();
+    }
+
+    #[gpui::test]
+    async fn test_preflight_recovers_from_usage_after_length_stop(cx: &mut TestAppContext) {
+        let (thread, _stream, fake) = setup_thread_for_test(cx).await;
+        let model = configure_preflight_for_test(&thread, &fake, cx);
+        for count in [60_000, 60_000, 27_000, 19_000] {
+            fake.queue_input_token_count(count);
+        }
+        let new_user = ClientUserMessageId::new();
+        let _events = thread
+            .update(cx, |thread, cx| {
+                thread.send(new_user.clone(), vec!["Finish my task"], cx)
+            })
+            .unwrap();
+        cx.run_until_parked();
+
+        let request = fake.pending_completions().pop().unwrap();
+        fake.send_event(
+            &model,
+            &request,
+            LanguageModelCompletionEvent::Thinking {
+                text: "Interrupted reasoning".into(),
+                signature: None,
+            },
+        );
+        fake.send_event(
+            &model,
+            &request,
+            LanguageModelCompletionEvent::Stop(StopReason::MaxTokens),
+        );
+        cx.run_until_parked();
+        assert_eq!(fake.input_token_count_requests().len(), 1);
+        fake.send_event(
+            &model,
+            &request,
+            LanguageModelCompletionEvent::UsageUpdate(TokenUsage {
+                input_tokens: 84_427,
+                cache_read_input_tokens: 10_000,
+                output_tokens: 3_874,
+                ..Default::default()
+            }),
+        );
+        fake.end_stream(&model, &request);
+        cx.run_until_parked();
+
+        thread.read_with(cx, |thread, _| {
+            assert_eq!(thread.last_user_message_id(), Some(new_user.clone()));
+            assert_eq!(thread.cumulative_token_usage().output_tokens, 3_874);
+            assert_eq!(
+                thread.latest_request_token_usage().map(total_input_tokens),
+                Some(94_427)
+            );
+        });
+        let summary_request = fake.pending_completions().pop().unwrap();
+        assert!(
+            !summary_request
+                .messages
+                .iter()
+                .flat_map(|message| &message.content)
+                .any(|part| matches!(part, MessageContent::Thinking { .. }))
+        );
+        finish_compaction(&fake, &model, "Continue the original task", cx);
+        let resumed = fake.pending_completions().pop().unwrap();
+        assert_eq!(request.prompt_id, resumed.prompt_id);
+        assert_eq!(resumed.max_output_tokens, None);
+        assert_eq!(fake.input_token_count_requests().len(), 4);
+        fake.end_last(&model);
+        cx.run_until_parked();
+    }
+
+    #[gpui::test]
+    async fn test_preflight_incremental_compaction_uses_smaller_model_and_commits_atomically(
+        cx: &mut TestAppContext,
+    ) {
+        let (thread, _stream, fake) = setup_thread_for_test(cx).await;
+        let model = configure_preflight_for_test(&thread, &fake, cx);
+        fake.update_model("compaction", |model| {
+            model.max_token_count = 8_192;
+            model.max_input_tokens = 8_192;
+            model.max_output_tokens = None;
+        });
+        let compaction_model = fake.model("compaction");
+        cx.update(|cx| set_registry_compaction_model(cx, Some(compaction_model.clone())));
+        for count in [94_427, 8_000, 4_000, 5_000, 19_000] {
+            fake.queue_input_token_count(count);
+        }
+        let _events = thread
+            .update(cx, |thread, cx| {
+                thread
+                    .messages
+                    .push(user_text_message(ClientUserMessageId::new(), "old goal"));
+                thread
+                    .messages
+                    .push(agent_text_message("completed first step"));
+                thread.send(ClientUserMessageId::new(), vec!["next step"], cx)
+            })
+            .unwrap();
+        cx.run_until_parked();
+        let first = fake
+            .pending_completions_for(&compaction_model)
+            .pop()
+            .unwrap();
+        assert_eq!(first.max_output_tokens, Some(2048));
+        assert_eq!(fake.input_token_count_requests().len(), 3);
+        finish_compaction(&fake, &compaction_model, "Intermediate summary", cx);
+        thread.read_with(cx, |thread, _| {
+            assert!(
+                !thread
+                    .messages
+                    .iter()
+                    .any(|message| matches!(message.as_ref(), Message::Compaction(_)))
+            );
+        });
+        let second = fake
+            .pending_completions_for(&compaction_model)
+            .pop()
+            .unwrap();
+        assert!(second.messages.iter().flat_map(|message| &message.content).any(|part| {
+            matches!(part, MessageContent::Text(text) if text.contains("Intermediate summary"))
+        }));
+        finish_compaction(&fake, &compaction_model, "Combined summary", cx);
+
+        let normal = fake.pending_completions_for(&model).pop().unwrap();
+        assert_eq!(normal.max_output_tokens, None);
+        thread.read_with(cx, |thread, _| {
+            assert!(thread.to_markdown().contains("completed first step"));
+            assert!(thread.to_markdown().contains("Combined summary"));
+            assert!(!thread.to_markdown().contains("Intermediate summary"));
+        });
+        fake.end_last(&model);
+        cx.run_until_parked();
+    }
+
+    #[gpui::test]
+    async fn test_preflight_stops_after_nonproductive_compaction(cx: &mut TestAppContext) {
+        let (thread, _stream, fake) = setup_thread_for_test(cx).await;
+        let model = configure_preflight_for_test(&thread, &fake, cx);
+        for count in [94_427, 60_000, 94_427] {
+            fake.queue_input_token_count(count);
+        }
+        let mut events = thread
+            .update(cx, |thread, cx| {
+                thread.messages.push(agent_text_message("older work"));
+                thread.send(ClientUserMessageId::new(), vec!["next step"], cx)
+            })
+            .unwrap();
+        cx.run_until_parked();
+        finish_compaction(&fake, &model, "Nonproductive summary", cx);
+        assert!(fake.pending_completions().is_empty());
+        assert_eq!(fake.input_token_count_requests().len(), 3);
+        let mut error = None;
+        while let Some(event) = events.next().await {
+            if let Err(event_error) = event {
+                error = Some(event_error.to_string());
+            }
+        }
+        assert!(error.is_some_and(|error| error.contains("no meaningful progress")));
+    }
+
+    #[gpui::test]
+    async fn test_preflight_cancellation_drops_the_count_without_inference(
+        cx: &mut TestAppContext,
+    ) {
+        let (thread, _stream, fake) = setup_thread_for_test(cx).await;
+        configure_preflight_for_test(&thread, &fake, cx);
+        fake.queue_input_token_count(22_000);
+        let resume = fake.pause_next_input_token_count();
+        let _events = thread
+            .update(cx, |thread, cx| {
+                thread.send(
+                    ClientUserMessageId::new(),
+                    vec!["Cancel before inference"],
+                    cx,
+                )
+            })
+            .unwrap();
+        cx.run_until_parked();
+        assert_eq!(fake.input_token_count_requests().len(), 1);
+        assert!(fake.pending_completions().is_empty());
+        thread.update(cx, |thread, cx| thread.cancel(cx)).await;
+        assert!(resume.send(()).is_err());
+        assert!(fake.pending_completions().is_empty());
+    }
+
+    #[gpui::test]
+    async fn test_preflight_cancellation_keeps_the_original_history(cx: &mut TestAppContext) {
+        let (thread, _stream, fake) = setup_thread_for_test(cx).await;
+        let model = configure_preflight_for_test(&thread, &fake, cx);
+        for count in [94_427, 24_000] {
+            fake.queue_input_token_count(count);
+        }
+        let _events = thread
+            .update(cx, |thread, cx| {
+                thread.messages.push(agent_text_message("Completed work"));
+                thread.send(ClientUserMessageId::new(), vec!["Next step"], cx)
+            })
+            .unwrap();
+        cx.run_until_parked();
+        let summary_request = fake.pending_completions().pop().unwrap();
+        fake.send_last_text(&model, "Partial summary");
+        cx.run_until_parked();
+        thread.update(cx, |thread, cx| thread.cancel(cx)).await;
+        assert!(fake.is_stream_closed(&model, &summary_request));
+        thread.read_with(cx, |thread, _| {
+            assert!(thread.to_markdown().contains("Completed work"));
+            assert!(
+                !thread
+                    .messages
+                    .iter()
+                    .any(|message| matches!(message.as_ref(), Message::Compaction(_)))
+            );
+        });
+    }
+
+    #[gpui::test]
+    async fn test_preflight_disabled_compaction_rejects_an_oversized_prompt(
+        cx: &mut TestAppContext,
+    ) {
+        let (thread, _stream, fake) = setup_thread_for_test(cx).await;
+        configure_preflight_for_test(&thread, &fake, cx);
+        cx.update(|cx| {
+            let settings = AgentSettings::get_global(cx).auto_compact;
+            set_auto_compact_settings(
+                cx,
+                AutoCompactSettings {
+                    enabled: false,
+                    ..settings
+                },
+            );
+        });
+        fake.queue_input_token_count(94_427);
+        let mut events = thread
+            .update(cx, |thread, cx| {
+                thread.send(
+                    ClientUserMessageId::new(),
+                    vec!["Do not compact this automatically"],
+                    cx,
+                )
+            })
+            .unwrap();
+        cx.run_until_parked();
+        assert!(fake.pending_completions().is_empty());
+        assert_eq!(fake.input_token_count_requests().len(), 1);
+        let mut error = None;
+        while let Some(event) = events.next().await {
+            if let Err(event_error) = event {
+                error = Some(event_error.to_string());
+            }
+        }
+        assert!(error.is_some_and(|error| error.contains("Automatic compaction is disabled")));
+    }
+
     async fn setup_thread_for_test(
         cx: &mut TestAppContext,
     ) -> (
@@ -8160,6 +9176,7 @@ mod tests {
                     agent_settings::AutoCompactSettings {
                         enabled: true,
                         threshold: AutoCompactThreshold::TokensRemaining(20_000),
+                        ..Default::default()
                     },
                 );
                 insert_request_token_usage(
@@ -8203,6 +9220,7 @@ mod tests {
                 agent_settings::AutoCompactSettings {
                     enabled: true,
                     threshold: AutoCompactThreshold::Percentage(0.9),
+                    ..Default::default()
                 },
             );
             thread.update(cx, |thread, cx| {
@@ -8242,6 +9260,7 @@ mod tests {
                 agent_settings::AutoCompactSettings {
                     enabled: false,
                     threshold: AutoCompactThreshold::Percentage(0.9),
+                    ..Default::default()
                 },
             );
             thread.update(cx, |thread, cx| {
@@ -8276,6 +9295,7 @@ mod tests {
                 agent_settings::AutoCompactSettings {
                     enabled: true,
                     threshold: AutoCompactThreshold::TokensUsed(100_000),
+                    ..Default::default()
                 },
             );
             thread.update(cx, |thread, cx| {
@@ -8312,6 +9332,7 @@ mod tests {
                     agent_settings::AutoCompactSettings {
                         enabled: true,
                         threshold: AutoCompactThreshold::TokensRemaining(20_000),
+                        ..Default::default()
                     },
                 );
                 insert_request_token_usage(
@@ -9044,6 +10065,7 @@ mod tests {
                 agent_settings::AutoCompactSettings {
                     enabled: true,
                     threshold: agent_settings::AutoCompactThreshold::Percentage(0.5),
+                    ..Default::default()
                 },
             );
             let compaction_model = compaction_model.clone();

@@ -181,6 +181,33 @@ impl fmt::Display for AutoCompactThreshold {
 pub struct AutoCompactSettings {
     pub enabled: bool,
     pub threshold: AutoCompactThreshold,
+    pub preflight_token_count: Option<bool>,
+    pub generation_headroom: Option<u64>,
+    pub safety_margin: Option<u64>,
+    pub max_compaction_attempts: u8,
+    pub incremental_compaction: bool,
+    pub compaction_max_output_tokens: Option<u64>,
+    pub disable_compaction_thinking: bool,
+    pub recover_on_context_exhaustion: bool,
+    pub max_recovery_attempts: u8,
+}
+
+impl Default for AutoCompactSettings {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            threshold: AutoCompactThreshold::DEFAULT,
+            preflight_token_count: None,
+            generation_headroom: None,
+            safety_margin: None,
+            max_compaction_attempts: 4,
+            incremental_compaction: true,
+            compaction_max_output_tokens: None,
+            disable_compaction_thinking: true,
+            recover_on_context_exhaustion: true,
+            max_recovery_attempts: 3,
+        }
+    }
 }
 
 fn parse_auto_compact_threshold(raw: &str) -> anyhow::Result<AutoCompactThreshold> {
@@ -830,6 +857,23 @@ impl Settings for AgentSettings {
                 AutoCompactSettings {
                     enabled: auto_compact.enabled.unwrap(),
                     threshold,
+                    preflight_token_count: auto_compact.preflight_token_count,
+                    generation_headroom: auto_compact.generation_headroom,
+                    safety_margin: auto_compact.safety_margin,
+                    max_compaction_attempts: auto_compact
+                        .max_compaction_attempts
+                        .unwrap_or(4)
+                        .clamp(1, 16) as u8,
+                    incremental_compaction: auto_compact.incremental_compaction.unwrap_or(true),
+                    compaction_max_output_tokens: auto_compact.compaction_max_output_tokens,
+                    disable_compaction_thinking: auto_compact
+                        .disable_compaction_thinking
+                        .unwrap_or(true),
+                    recover_on_context_exhaustion: auto_compact
+                        .recover_on_context_exhaustion
+                        .unwrap_or(true),
+                    max_recovery_attempts: auto_compact.max_recovery_attempts.unwrap_or(3).min(16)
+                        as u8,
                 }
             },
             enable_feedback: agent.enable_feedback.unwrap(),

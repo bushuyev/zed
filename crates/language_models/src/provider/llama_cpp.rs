@@ -11,8 +11,8 @@ use language_model::{
     LanguageModelId, LanguageModelName, LanguageModelProvider, LanguageModelProviderId,
     LanguageModelProviderName, LanguageModelProviderState, LanguageModelRequest,
     LanguageModelToolChoice, LanguageModelToolChoiceSupport, LanguageModelToolResultContent,
-    MessageContent, ModelRateLimiters, PromptCompactionStrategy, ProviderSettingsView, RateLimiter,
-    Role, SubPageProviderSettings, env_var, unavailable_error,
+    MessageContent, ModelRateLimiters, PromptCompactionStrategy, ProviderErrorCategory,
+    ProviderSettingsView, RateLimiter, Role, SubPageProviderSettings, env_var, unavailable_error,
 };
 use llama_cpp::{
     LLAMA_CPP_API_URL, ModelEntry, Props, get_models, get_props, stream_chat_completion,
@@ -430,6 +430,15 @@ fn compute_effective_models(
         &settings.available_models,
         settings.context_window,
     );
+    for model in models.values_mut() {
+        if let Some(runtime_capacity) = fetched_models
+            .iter()
+            .find(|fetched| fetched.name == model.name)
+            .and_then(|fetched| fetched.runtime_context_window)
+        {
+            model.max_tokens = model.max_tokens.min(runtime_capacity);
+        }
+    }
     models
 }
 
@@ -446,9 +455,11 @@ fn sync_capability_cells(cells: &CapabilityCells, effective: &HashMap<String, ll
 /// is loaded. An unloaded router model can't be probed, so we assume optimistic
 /// capabilities and let re-discovery refine them on load.
 fn model_from_entry(entry: &ModelEntry, props: Option<&Props>) -> llama_cpp::Model {
-    let max_tokens = props
+    let runtime_context_window = props
         .and_then(Props::context_length)
         .or_else(|| entry.meta.as_ref().and_then(|meta| meta.n_ctx))
+        .filter(|context| *context > 0);
+    let max_tokens = runtime_context_window
         .or_else(|| entry.meta.as_ref().and_then(|meta| meta.n_ctx_train))
         .unwrap_or(ASSUMED_UNLOADED_CONTEXT);
     // Trust `/props` when present. Without it, assume tools for an unloaded model
@@ -460,14 +471,17 @@ fn model_from_entry(entry: &ModelEntry, props: Option<&Props>) -> llama_cpp::Mod
     let supports_images = props.is_some_and(Props::supports_images) || entry.supports_images_hint();
     let supports_thinking = props.is_some_and(Props::supports_thinking);
 
-    llama_cpp::Model::new(
-        &entry.id,
-        Some(&display_name_for(&entry.id)),
-        Some(max_tokens),
-        supports_tools,
-        supports_images,
-        supports_thinking,
-    )
+    llama_cpp::Model {
+        runtime_context_window,
+        ..llama_cpp::Model::new(
+            &entry.id,
+            Some(&display_name_for(&entry.id)),
+            Some(max_tokens),
+            supports_tools,
+            supports_images,
+            supports_thinking,
+        )
+    }
 }
 
 /// Friendly display name from a model id, which is often a `.gguf` file path.
@@ -596,7 +610,7 @@ impl LlamaCppLanguageModelProvider {
             None => LanguageModelName::from(display_name.to_string()),
         };
         LanguageModel {
-            prompt_compaction_strategy: PromptCompactionStrategy::PreserveRequestPrefix,
+            prompt_compaction_strategy: PromptCompactionStrategy::RebuildPrompt,
             supports_tools: capabilities.supports_tools,
             tool_choice_support: LanguageModelToolChoiceSupport {
                 auto: capabilities.supports_tools,
@@ -641,13 +655,7 @@ impl LlamaCppLanguageModelProvider {
         Result<futures::stream::BoxStream<'static, Result<llama_cpp::ResponseStreamEvent>>>,
     > {
         let http_client = self.http_client.clone();
-        let (api_key, api_url, extra_headers) = self.state.read_with(cx, |state, cx| {
-            let api_url = LlamaCppLanguageModelProvider::api_url(cx);
-            let extra_headers = LlamaCppLanguageModelProvider::settings(cx)
-                .custom_headers
-                .clone();
-            (state.api_key_state.key(&api_url), api_url, extra_headers)
-        });
+        let (api_key, api_url, extra_headers) = self.connection(cx);
 
         let future = request_limiter.stream(async move {
             let stream = stream_chat_completion(
@@ -662,6 +670,29 @@ impl LlamaCppLanguageModelProvider {
         });
 
         async move { Ok(future.await?.boxed()) }.boxed()
+    }
+
+    fn connection(&self, cx: &AsyncApp) -> (Option<Arc<str>>, SharedString, CustomHeaders) {
+        self.state.read_with(cx, |state, cx| {
+            let api_url = Self::api_url(cx);
+            let extra_headers = Self::settings(cx).custom_headers.clone();
+            (state.api_key_state.key(&api_url), api_url, extra_headers)
+        })
+    }
+
+    fn build_request(
+        &self,
+        model: &LanguageModel,
+        request: LanguageModelRequest,
+        cx: &AsyncApp,
+    ) -> Result<llama_cpp::ChatCompletionRequest, LanguageModelCompletionError> {
+        let (config, capabilities) = cx.update(|cx| self.config(model, cx))?;
+        Ok(build_llama_cpp_request(
+            &config.name,
+            config.supports_images,
+            capabilities,
+            request,
+        )?)
     }
 }
 
@@ -738,6 +769,41 @@ impl LanguageModelProvider for LlamaCppLanguageModelProvider {
 }
 
 impl LanguageModelClient for LlamaCppLanguageModelProvider {
+    fn preflight_context_window(&self, model: &LanguageModel, cx: &App) -> Option<u64> {
+        Some(
+            self.config(model, cx)
+                .map_or(model.max_token_count(), |(_, capabilities)| {
+                    capabilities.max_tokens
+                }),
+        )
+    }
+
+    fn input_token_count_is_exact(&self) -> bool {
+        true
+    }
+
+    fn count_input_tokens(
+        &self,
+        model: &LanguageModel,
+        request: LanguageModelRequest,
+        cx: &AsyncApp,
+    ) -> BoxFuture<'static, Result<Option<u64>, LanguageModelCompletionError>> {
+        let request = self.build_request(model, request, cx);
+        let (api_key, api_url, extra_headers) = self.connection(cx);
+        let http_client = self.http_client.clone();
+        async move {
+            Ok(llama_cpp::count_input_tokens(
+                http_client.as_ref(),
+                &api_url,
+                api_key.as_deref(),
+                &request?,
+                &extra_headers,
+            )
+            .await?)
+        }
+        .boxed()
+    }
+
     fn stream_completion(
         &self,
         model: &LanguageModel,
@@ -745,27 +811,41 @@ impl LanguageModelClient for LlamaCppLanguageModelProvider {
         cx: &AsyncApp,
     ) -> BoxFuture<'static, Result<LanguageModelCompletionStream, LanguageModelCompletionError>>
     {
-        let (config, capabilities) = match cx.update(|cx| self.config(model, cx)) {
-            Ok(config) => config,
-            Err(error) => return async move { Err(error) }.boxed(),
-        };
         let request_limiter = self.request_limiters.for_model(&model.id);
-        let request = match build_llama_cpp_request(
-            &config.name,
-            config.supports_images,
-            capabilities,
-            request,
-        ) {
+        let request = match self.build_request(model, request, cx) {
             Ok(request) => request,
-            Err(error) => return async move { Err(error.into()) }.boxed(),
+            Err(error) => return async move { Err(error) }.boxed(),
         };
         let completions = self.stream_llama_cpp_request(request, &request_limiter, cx);
         async move {
             let mapper = ChatCompletionEventMapper::new();
-            Ok(mapper.map_stream(completions.await?).boxed())
+            let stream = completions.await.map_err(llama_cpp_completion_error)?;
+            Ok(mapper
+                .map_stream(
+                    stream
+                        .map(|event| event.map_err(llama_cpp_completion_error))
+                        .boxed(),
+                )
+                .boxed())
         }
         .boxed()
     }
+}
+
+fn llama_cpp_completion_error(error: anyhow::Error) -> LanguageModelCompletionError {
+    if let Some(overflow) = error.downcast_ref::<llama_cpp::ContextWindowExceeded>() {
+        return LanguageModelCompletionError::from_provider_response(
+            PROVIDER_NAME,
+            Some(http_client::StatusCode::BAD_REQUEST),
+            Some("exceed_context_size_error".into()),
+            overflow.to_string(),
+            None,
+            ProviderErrorCategory::PromptTooLarge {
+                tokens: overflow.prompt_tokens,
+            },
+        );
+    }
+    error.into()
 }
 
 fn build_llama_cpp_request(
@@ -941,6 +1021,17 @@ fn build_llama_cpp_request(
         // llama.cpp models often ship recommended sampler settings, so override
         // temperature only when the request sets one.
         temperature: request.temperature,
+        reasoning_effort: if request.thinking_allowed {
+            request.thinking_effort
+        } else {
+            Some("none".into())
+        },
+        // Some server builds only honor the template switch when reasoning is enabled by default.
+        chat_template_kwargs: (!request.thinking_allowed).then_some(
+            llama_cpp::ChatTemplateKwargs {
+                enable_thinking: false,
+            },
+        ),
         tools,
         tool_choice,
         stream_options: Some(llama_cpp::StreamOptions {
@@ -1028,6 +1119,7 @@ fn merge_settings_into_models(
                     name: setting_model.name.clone(),
                     display_name: setting_model.display_name.clone(),
                     max_tokens: context_window.unwrap_or(setting_model.max_tokens),
+                    runtime_context_window: None,
                     supports_tools: setting_model.supports_tools.unwrap_or(false),
                     supports_images: setting_model.supports_images.unwrap_or(false),
                     supports_thinking: setting_model.supports_thinking.unwrap_or(false),
@@ -1702,6 +1794,122 @@ mod tests {
             }
             message => panic!("unexpected message: {message:?}"),
         }
+    }
+
+    #[test]
+    fn preflight_uses_the_same_http_body_as_generation() -> Result<()> {
+        use futures::{AsyncReadExt as _, executor::block_on};
+        use http_client::{AsyncBody, Response};
+
+        let capabilities = LiveCapabilities {
+            max_tokens: 98_304,
+            supports_tools: false,
+            supports_thinking: true,
+        };
+        let request = LanguageModelRequest {
+            thinking_allowed: true,
+            thinking_effort: Some("xhigh".into()),
+            messages: vec![language_model::LanguageModelRequestMessage {
+                role: Role::User,
+                content: vec!["Count my request".into()],
+                cache: false,
+                reasoning_details: None,
+            }],
+            ..Default::default()
+        };
+        let captured = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let http_client = FakeHttpClient::create({
+            let captured = captured.clone();
+            move |mut request| {
+                let captured = captured.clone();
+                async move {
+                    assert_eq!(request.headers()["Authorization"], "Bearer key");
+                    let path = request.uri().path().to_owned();
+                    let mut body = String::new();
+                    request.body_mut().read_to_string(&mut body).await?;
+                    captured
+                        .lock()
+                        .unwrap()
+                        .push(serde_json::from_str::<serde_json::Value>(&body)?);
+                    let response = match path.as_str() {
+                        "/v1/chat/completions/input_tokens" => {
+                            r#"{"object":"response.input_tokens","input_tokens":94427}"#
+                        }
+                        "/v1/chat/completions" => "data: [DONE]\n\ndata: ignored after done\n",
+                        _ => anyhow::bail!("unexpected endpoint {path}"),
+                    };
+                    Ok(Response::builder().body(AsyncBody::from(response))?)
+                }
+            }
+        });
+        let headers = CustomHeaders::default();
+        let normal = || build_llama_cpp_request("test-model", false, capabilities, request.clone());
+        assert_eq!(
+            block_on(llama_cpp::count_input_tokens(
+                http_client.as_ref(),
+                "http://localhost:8080",
+                Some("key"),
+                &normal()?,
+                &headers,
+            ))?,
+            Some(94_427)
+        );
+        let mut stream = block_on(stream_chat_completion(
+            http_client.as_ref(),
+            "http://localhost:8080",
+            Some("key"),
+            normal()?,
+            &headers,
+        ))?;
+        assert!(block_on(stream.next()).is_none());
+
+        let captured = captured.lock().unwrap();
+        assert_eq!(captured[0], captured[1]);
+        assert_eq!(captured[0]["reasoning_effort"], "xhigh");
+        assert!(captured[0].get("max_tokens").is_none());
+
+        let compaction = build_llama_cpp_request(
+            "test-model",
+            false,
+            capabilities,
+            LanguageModelRequest {
+                thinking_allowed: false,
+                max_output_tokens: Some(8192),
+                ..request
+            },
+        )?;
+        let compaction_json = serde_json::to_value(&compaction)?;
+        assert_eq!(compaction_json["reasoning_effort"], "none");
+        assert_eq!(compaction_json["max_tokens"], 8192);
+        assert_eq!(
+            compaction_json["chat_template_kwargs"]["enable_thinking"],
+            false
+        );
+        assert!(captured[0].get("chat_template_kwargs").is_none());
+        let older_server = FakeHttpClient::with_404_response();
+        assert_eq!(
+            block_on(llama_cpp::count_input_tokens(
+                older_server.as_ref(),
+                "http://localhost:8080",
+                None,
+                &compaction,
+                &headers,
+            ))?,
+            None
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn configured_context_is_clamped_to_the_per_slot_capacity() {
+        let fetched = model_from_entry(&entry("m", Some(49_152), Some(131_072)), None);
+        let settings = LlamaCppSettings {
+            auto_discover: true,
+            context_window: Some(98_304),
+            ..Default::default()
+        };
+        let models = compute_effective_models(&[fetched], &settings);
+        assert_eq!(models["m"].max_tokens, 49_152);
     }
 
     #[test]
