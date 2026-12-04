@@ -7461,7 +7461,11 @@ impl GitPanel {
                 .child(
                     h_flex()
                         .gap_1()
-                        .child(self.render_changes_mode_menu(cx))
+                        .child(
+                            div()
+                                .debug_selector(|| "git-panel-changes-mode-trigger".into())
+                                .child(self.render_changes_mode_menu(cx)),
+                        )
                         .children(continuation)
                         .child(
                             ButtonLike::new("diff-button")
@@ -17162,11 +17166,10 @@ mod tests {
         cx.dispatch_action(menu::SelectLast);
         cx.dispatch_action(menu::SelectChild);
         draw_panel_frames(cx);
-        let header_bounds = cx
-            .debug_bounds("git-panel-changes-header")
-            .expect("changes header should be rendered");
-        let trigger_point = gpui::point(header_bounds.left() + px(16.), header_bounds.center().y);
-        cx.simulate_click(trigger_point, Modifiers::none());
+        let trigger_bounds = cx
+            .debug_bounds("git-panel-changes-mode-trigger")
+            .expect("changes mode trigger should be rendered");
+        cx.simulate_click(trigger_bounds.center(), Modifiers::none());
         draw_panel_frames(cx);
         panel.update_in(cx, |panel, window, _| {
             assert!(!panel.changes_mode_menu_handle.is_deployed());
