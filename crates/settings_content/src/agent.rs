@@ -225,6 +225,8 @@ pub struct AutoCompactSettingsContent {
     pub incremental_compaction: Option<bool>,
     /// Maximum tokens to generate for a summary, subject to the summary model's capacity.
     pub compaction_max_output_tokens: Option<u64>,
+    /// Target length of a managed compaction handoff. Null targets up to 4096 tokens and scales for small models.
+    pub compaction_target_summary_tokens: Option<u64>,
     /// Disable reasoning for managed compaction, even when it uses the thread's model.
     pub disable_compaction_thinking: Option<bool>,
     /// Compact and resume the current turn after a confirmed context overflow.

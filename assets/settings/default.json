@@ -1329,6 +1329,8 @@
       "incremental_compaction": true,
       // Null reserves and caps summary output at up to 8192 tokens, scaled for small models.
       "compaction_max_output_tokens": null,
+      // Preferred handoff length, separate from the generation ceiling.
+      "compaction_target_summary_tokens": null,
       "disable_compaction_thinking": true,
       "recover_on_context_exhaustion": true,
       "max_recovery_attempts": 3,

@@ -134,7 +134,11 @@ For a local model running unattended, you can increase the attempt limits and sh
 
 The native llama.cpp provider counts the pending request before inference, including tool definitions and results. The server counts the formatted request through `POST /v1/chat/completions/input_tokens`. If that endpoint is unavailable, Zed uses a conservative local estimate. The effective context window is the smaller of the configured limit and the runtime per-slot capacity when the server reports it.
 
-When a pending request exceeds its budget, Zed compacts the history, rebuilds the request, and counts it again. Zed can split oversized history into complete message groups for a smaller compaction model. It keeps the original transcript and the latest user request. If an already-started response exhausts the context and the server supplies enough evidence, Zed can compact and resume the same turn without replaying completed tool calls. An ambiguous length stop still appears as **Output Limit Reached**.
+Zed uses a soft input budget to trigger proactive compaction and a hard input budget to reserve generation headroom and a safety margin. Before saving a managed summary, it counts the proposed next request and checks that the handoff makes meaningful room while keeping the latest user request verbatim. The original conversation remains in the transcript.
+
+A length stop can mean the summary reached its output allowance while the context still has room. Zed retries with a shorter handoff target and can increase the output allowance within the configured maximum and verified context. It can split the input at complete message boundaries, retain productive drafts through transient errors, and use bounded excerpts of large historical tool results. Empty summaries, tool calls, and strongly repetitive output are rejected. Refusals end compaction with an error.
+
+If proactive compaction fails, Zed can briefly keep working above the soft limit. It first counts the capped continuation exactly and verifies that the request and its output allowance fit within the hard budget. The cooldown allows up to two bounded requests and ends sooner if the prompt grows materially or exceeds the hard budget. Confirmed context overflow requires a successful reduction before continuing. Compaction and context recovery preserve completed tool results.
 
 These options are under `agent.auto_compact`:
 
@@ -143,9 +147,10 @@ These options are under `agent.auto_compact`:
 | `preflight_token_count` | `null` | Enables preflight automatically for native llama.cpp. Set `true` to opt another provider in or `false` to use the historical-usage trigger. |
 | `generation_headroom` | `null` | Reserves one third of the window, up to 32,768 tokens, when omitted. This does not limit actual generation. |
 | `safety_margin` | `null` | Reserves up to 512 extra tokens, scaled for small contexts. |
-| `max_compaction_attempts` | `4` | Limits consecutive compaction attempts for a pending request. |
+| `max_compaction_attempts` | `4` | Limits consecutive compaction operations, including failed operations. A managed operation may start up to 12 summary requests, with at most 24 across operations before regular inference resumes. |
 | `incremental_compaction` | `true` | Allows smaller summary requests and bounded excerpts from oversized historical tool results. The full results stay in the transcript. |
-| `compaction_max_output_tokens` | `null` | Caps summary generation at a quarter of the summary model's window, up to 8,192 tokens, when omitted. |
+| `compaction_target_summary_tokens` | `null` | Targets up to 4,096 tokens per handoff, scaled to the history and model. Retries can request shorter handoffs. |
+| `compaction_max_output_tokens` | `null` | Sets the maximum **generation** allowance, including reasoning tokens. When omitted, this is a quarter of the compaction model’s window, up to 8,192 tokens. |
 | `disable_compaction_thinking` | `true` | Turns reasoning off for preflight-managed compaction while leaving the thread's setting in effect for normal inference. |
 | `recover_on_context_exhaustion` | `true` | Compacts and resumes when the provider rejects the prompt for size or a length stop reaches the context boundary. |
 | `max_recovery_attempts` | `3` | Limits consecutive recoveries. Set `0` to allow zero recovery attempts. |
@@ -179,7 +184,8 @@ For a 98,304-token llama.cpp slot, this configuration keeps normal Qwen reasonin
       "threshold": "65%",
       "generation_headroom": 32768,
       "safety_margin": 512,
-      "compaction_max_output_tokens": 8192
+      "compaction_target_summary_tokens": 4096,
+      "compaction_max_output_tokens": 24576
     }
   }
 }

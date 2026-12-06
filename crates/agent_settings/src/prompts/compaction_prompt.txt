@@ -7,4 +7,4 @@ Include:
 - Next: the specific steps that remain
 - Pitfalls: anything tried that didn't work
 
-Write it so the next agent can act without re-asking the user. Be concise and well-structured.
+Write a concise, complete handoff so the next agent can act without re-asking the user. Keep exact user constraints and distinguish confirmed work from plans. Reference paths and key results in place of full source files, command output, or earlier reasoning. Write the handoff directly in plain text without invoking tools.

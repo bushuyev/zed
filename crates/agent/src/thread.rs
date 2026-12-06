@@ -1,3 +1,4 @@
+mod compaction;
 mod context_budget;
 mod recovery;
 
@@ -29,6 +30,10 @@ use anyhow::{Context as _, Result, anyhow};
 use chrono::{DateTime, Local, Utc};
 use client::UserStore;
 use collections::{HashMap, HashSet, IndexMap};
+use compaction::{
+    CompactionFailure, CompactionFailureKind, MAX_SUMMARY_PROBES, MAX_SUMMARY_REQUESTS,
+    MAX_SUMMARY_REQUESTS_PER_CYCLE, SummaryPolicy, productive, strongly_repetitive,
+};
 use context_budget::{ContextBudget, InputCount, count_request};
 use fs::Fs;
 use futures::{
@@ -2943,6 +2948,8 @@ impl Thread {
             let prompt_id = self.prompt_id.clone();
             let event_stream = event_stream.clone();
             async move |this, cx| {
+                let mut recovery = RecoveryState::default();
+                let mut summary_requests = 0;
                 let result = if let Some((model, _, Some(request), _)) = compaction {
                     Self::stream_compaction(
                         &this,
@@ -2963,6 +2970,9 @@ impl Thread {
                         insertion_ix,
                         Some(id),
                         settings,
+                        &mut recovery,
+                        &mut summary_requests,
+                        None,
                         cx,
                     )
                     .await
@@ -2988,7 +2998,7 @@ impl Thread {
                     // so we leave `pending_compaction_telemetry` in place here.
                     Ok(_) => event_stream.send_stop(acp_v2::StopReason::EndTurn),
                     Err(error) => {
-                        log::error!("Manual compaction failed: {:?}", error);
+                        log::warn!(target: "agent_compaction", "prompt={prompt_id} manual_compaction_failed kind={:?}", error.downcast_ref::<CompactionFailure>().map(|failure| failure.kind));
                         this.update(cx, |this, _| {
                             this.emit_compaction_telemetry_outcome(
                                 "failed",
@@ -3163,8 +3173,11 @@ impl Thread {
     ) -> Result<()> {
         let mut recovery = RecoveryState::default();
         let mut intent = CompletionIntent::UserPrompt;
-        let mut previous_preflight = None::<InputCount>;
+        let mut approved_preflight = None::<(LanguageModel, LanguageModelRequest, InputCount)>;
+        let mut deferred_compaction = None::<(u64, u8)>;
         let mut compaction_attempts = 0;
+        let mut compactions_committed = 0;
+        let mut summary_requests = 0;
         let mut recoveries = 0;
         let mut force_compaction = false;
 
@@ -3175,9 +3188,15 @@ impl Thread {
                 return Ok(());
             }
             let recovery_settings = cx.update(|cx| AgentSettings::get_global(cx).auto_recover);
-            let compaction_result =
-                Self::perform_compaction_if_needed(this, event_stream, cancellation_rx.clone(), cx)
-                    .await;
+            let compaction_result = Self::perform_compaction_if_needed(
+                this,
+                event_stream,
+                cancellation_rx.clone(),
+                &mut recovery,
+                &mut summary_requests,
+                cx,
+            )
+            .await;
             if Self::retry_compaction_failure(
                 this,
                 event_stream,
@@ -3204,7 +3223,7 @@ impl Thread {
             // mid-turn changes (e.g. the user switches model, toggles tools,
             // or changes profile) take effect between tool-call rounds.
             // If a refusal fallback is active, use that model instead.
-            let (model, provider, request) = this.update(cx, |this, cx| {
+            let (model, provider, mut request) = this.update(cx, |this, cx| {
                 let model = refusal_fallback_model
                     .clone()
                     .or_else(|| this.model().cloned())
@@ -3235,9 +3254,16 @@ impl Thread {
             if let Some(budget) = &budget
                 && let Ok(provider) = &provider
             {
-                let count = futures::select_biased! {
-                    _ = cancellation_rx.changed().fuse() => return Ok(()),
-                    count = count_request(provider.as_ref(), &model, &request, cx).fuse() => count,
+                let count = match approved_preflight.take() {
+                    Some((approved_model, approved, count))
+                        if approved_model == model && approved == request =>
+                    {
+                        count
+                    }
+                    _ => futures::select_biased! {
+                        _ = cancellation_rx.changed().fuse() => return Ok(()),
+                        count = count_request(provider.as_ref(), &model, &request, cx).fuse() => count,
+                    },
                 };
                 if *cancellation_rx.borrow() {
                     return Ok(());
@@ -3249,101 +3275,182 @@ impl Thread {
                     cx.notify();
                 })?;
                 let compact = force_compaction || count.tokens > budget.input;
-                log::debug!(
-                    "Context preflight thread={:?} model={}/{} input={} ({}) capacity={} budget={} compact={}",
-                    request.thread_id,
-                    model.provider_id(),
-                    model.telemetry_id(),
-                    count.tokens,
-                    count.source,
-                    budget.capacity,
-                    budget.input,
-                    compact,
-                );
                 if compact {
-                    let diagnostic = format!(
-                        "{} input tokens ({}) for a {}-token context with an input budget of {}. \
-                         {} tokens remain for generation. Compactions tried: {compaction_attempts}; \
-                         context recoveries: {recoveries}.",
-                        count.tokens,
-                        count.source,
-                        budget.capacity,
-                        budget.input,
-                        budget.capacity.saturating_sub(count.tokens),
-                    );
-                    anyhow::ensure!(
-                        settings.enabled,
-                        "Automatic compaction is disabled. {diagnostic}"
-                    );
-                    if let Some(previous) = previous_preflight {
-                        let minimum_reduction = (previous.tokens / 1000).max(1);
+                    let can_defer = !force_compaction
+                        && recovery_settings.enabled
+                        && count.source == "provider_exact"
+                        && count.tokens <= budget.hard_input;
+                    let cooling_down = can_defer
+                        && deferred_compaction.is_some_and(|(previous, remaining)| {
+                            remaining > 0
+                                && count.tokens.saturating_sub(previous)
+                                    < (budget.capacity / 64).max(1024)
+                        });
+                    if !cooling_down {
                         anyhow::ensure!(
-                            previous.tokens.saturating_sub(count.tokens) >= minimum_reduction,
-                            "Context compaction made no meaningful progress. {diagnostic}"
+                            settings.enabled,
+                            "Automatic compaction is disabled. {} input tokens ({}) exceed the {}-token input budget for a {}-token context.",
+                            count.tokens,
+                            count.source,
+                            budget.input,
+                            budget.capacity,
                         );
-                    }
-                    anyhow::ensure!(
-                        compaction_attempts < settings.max_compaction_attempts,
-                        "The context still exceeds its budget after compaction. {diagnostic}"
-                    );
-                    let (compaction_model, insertion_ix) = this.update(cx, |this, cx| {
-                        let compaction_model = this.compaction_model(cx)
-                            .ok_or_else(|| anyhow!(NoModelConfiguredError))?;
-                        let insertion_ix = this.managed_compaction_target()
-                            .ok_or_else(|| anyhow!(
-                                "There is no more history to summarize. Shorten the current user message, \
-                                 attachments or project instructions, or select a larger context. {diagnostic}"
-                            ))?;
-                        this.current_request_token_usage = TokenUsage::default();
-                        if this.pending_compaction_telemetry.is_none() {
-                            this.pending_compaction_telemetry =
-                                this.build_compaction_telemetry("auto", &compaction_model, cx);
+                        anyhow::ensure!(
+                            compaction_attempts < settings.max_compaction_attempts,
+                            "Context compaction stopped after {compaction_attempts} operations ({compactions_committed} committed). {} input tokens ({}) for a {}-token context. Soft budget: {}; hard budget: {}. Shorten the request or select a larger context.",
+                            count.tokens,
+                            count.source,
+                            budget.capacity,
+                            budget.input,
+                            budget.hard_input,
+                        );
+                        compaction_attempts += 1;
+                        log::info!(target: "agent_compaction",
+                            "prompt={prompt_id} operation={compaction_attempts} committed={compactions_committed} input={} source={} capacity={} soft_budget={} hard_budget={} forced={force_compaction}",
+                            count.tokens, count.source, budget.capacity, budget.input, budget.hard_input,
+                        );
+                        let (compaction_model, insertion_ix) = this.update(cx, |this, cx| {
+                            let compaction_model = this
+                                .compaction_model(cx)
+                                .ok_or_else(|| anyhow!(NoModelConfiguredError))?;
+                            let insertion_ix = this.managed_compaction_target();
+                            if insertion_ix.is_some() && this.pending_compaction_telemetry.is_none()
+                            {
+                                this.pending_compaction_telemetry =
+                                    this.build_compaction_telemetry("auto", &compaction_model, cx);
+                            }
+                            anyhow::Ok((compaction_model, insertion_ix))
+                        })??;
+                        let compaction_model_name = compaction_model.telemetry_id();
+                        let mut validation = CompactionValidation {
+                            model: model.clone(),
+                            request: request.clone(),
+                            before: count,
+                            hard_input: budget.hard_input,
+                            append_resume: force_compaction,
+                            approved: None,
+                        };
+                        let result = if let Some(insertion_ix) = insertion_ix {
+                            Self::stream_managed_compaction(
+                                this,
+                                event_stream,
+                                cancellation_rx.clone(),
+                                compaction_model,
+                                insertion_ix,
+                                None,
+                                settings,
+                                &mut recovery,
+                                &mut summary_requests,
+                                Some(&mut validation),
+                                cx,
+                            )
+                            .await
+                        } else {
+                            Err(CompactionFailure::new(
+                                CompactionFailureKind::NoSummarizableHistory,
+                            )
+                            .into())
+                        };
+                        match result {
+                            Ok(ControlFlow::Break(())) => {
+                                anyhow::ensure!(
+                                    *cancellation_rx.borrow()
+                                        || !this.read_with(cx, |this, _| &this.prompt_id
+                                            == prompt_id)?,
+                                    "Conversation changed while preparing compaction. Retry the current turn."
+                                );
+                                return Ok(());
+                            }
+                            Ok(ControlFlow::Continue(())) => {
+                                approved_preflight = validation
+                                    .approved
+                                    .map(|(request, count)| (model.clone(), request, count));
+                                if force_compaction {
+                                    this.update(cx, |this, _| {
+                                        this.messages.push(Arc::new(Message::Resume))
+                                    })?;
+                                    force_compaction = false;
+                                }
+                                compactions_committed += 1;
+                                deferred_compaction = None;
+                                continue;
+                            }
+                            Err(error) => {
+                                if *cancellation_rx.borrow() {
+                                    return Ok(());
+                                }
+                                this.update(cx, |this, _| {
+                                    this.emit_compaction_telemetry_outcome(
+                                        "failed",
+                                        Some("Managed compaction failed".into()),
+                                    );
+                                })?;
+                                let deferable_error = error
+                                    .downcast_ref::<CompactionFailure>()
+                                    .is_some_and(CompactionFailure::can_defer)
+                                    || error
+                                        .downcast_ref::<LanguageModelCompletionError>()
+                                        .and_then(FailureKind::from_provider_error)
+                                        .is_some_and(|kind| kind.enabled(recovery_settings));
+                                if !can_defer || !deferable_error {
+                                    anyhow::bail!(
+                                        "Context compaction with {compaction_model_name} failed after {compaction_attempts} operations ({compactions_committed} committed). {} input tokens ({}) for a {}-token context. Soft budget: {}; hard budget: {}. Context recoveries: {recoveries}. {error}",
+                                        count.tokens,
+                                        count.source,
+                                        budget.capacity,
+                                        budget.input,
+                                        budget.hard_input,
+                                    );
+                                }
+                                log::warn!(target: "agent_compaction", "prompt={prompt_id} strategy=temporary_soft_limit_continuation failure={:?} input={} hard_budget={}",
+                                    error.downcast_ref::<CompactionFailure>().map(|failure| failure.kind), count.tokens, budget.hard_input);
+                                deferred_compaction = Some((count.tokens, 2));
+                            }
                         }
-                        anyhow::Ok((compaction_model, insertion_ix))
-                    })??;
-                    let compaction_model_name = compaction_model.telemetry_id();
-                    let result = Self::stream_managed_compaction(
-                        this,
-                        event_stream,
-                        cancellation_rx.clone(),
-                        compaction_model,
-                        insertion_ix,
-                        None,
-                        settings,
-                        cx,
-                    )
-                    .await;
-                    let context = format!(
-                        "Context compaction with {compaction_model_name} failed. {diagnostic}"
+                    }
+
+                    let allowance = budget.available_output(count.tokens).min(
+                        request
+                            .effective_max_output_tokens(model.max_output_tokens())
+                            .unwrap_or(u64::MAX),
                     );
-                    if Self::retry_compaction_failure(
-                        this,
-                        event_stream,
-                        &mut cancellation_rx,
-                        &mut recovery,
-                        recovery_settings,
-                        result,
-                        &context,
-                        cx,
-                    )
-                    .await?
-                    {
-                        continue;
+                    anyhow::ensure!(
+                        allowance > 0,
+                        "Compaction could not leave room for generation"
+                    );
+                    request.max_output_tokens = Some(allowance);
+                    let verified = futures::select_biased! {
+                        _ = cancellation_rx.changed().fuse() => return Ok(()),
+                        count = count_request(provider.as_ref(), &model, &request, cx).fuse() => count,
+                    };
+                    anyhow::ensure!(
+                        verified.source == "provider_exact"
+                            && verified.tokens <= budget.hard_input
+                            && allowance <= budget.available_output(verified.tokens),
+                        "Compaction failed and the bounded continuation did not fit the verified context. Count: {} ({}); hard budget: {}; output allowance: {allowance}.",
+                        verified.tokens,
+                        verified.source,
+                        budget.hard_input,
+                    );
+                    input_count = Some(verified);
+                    this.update(cx, |this, cx| {
+                        this.pending_context_size = Some((verified.tokens, budget.capacity));
+                        cx.emit(TokenUsageUpdated(this.latest_token_usage()));
+                        cx.notify();
+                    })?;
+                    if let Some((_, remaining)) = &mut deferred_compaction {
+                        *remaining = remaining.saturating_sub(1);
                     }
-                    if *cancellation_rx.borrow() {
-                        return Ok(());
-                    }
-                    if force_compaction {
-                        this.update(cx, |this, _| this.messages.push(Arc::new(Message::Resume)))?;
-                        force_compaction = false;
-                    }
-                    previous_preflight = Some(count);
-                    compaction_attempts += 1;
-                    continue;
+                } else {
+                    deferred_compaction = None;
+                    log::debug!(target: "agent_compaction", "prompt={prompt_id} input={} source={} capacity={} soft_budget={} hard_budget={}", count.tokens, count.source, budget.capacity, budget.input, budget.hard_input);
                 }
             }
-            previous_preflight = None;
-            compaction_attempts = 0;
+            if deferred_compaction.is_none() {
+                compaction_attempts = 0;
+                compactions_committed = 0;
+                summary_requests = 0;
+            }
             let output_limit = request.effective_max_output_tokens(model.max_output_tokens());
 
             telemetry::event!(
@@ -4010,7 +4117,9 @@ impl Thread {
     async fn perform_compaction_if_needed(
         this: &WeakEntity<Self>,
         event_stream: &ThreadEventStream,
-        cancellation_rx: watch::Receiver<bool>,
+        mut cancellation_rx: watch::Receiver<bool>,
+        recovery: &mut RecoveryState,
+        summary_requests: &mut u8,
         cx: &mut AsyncApp,
     ) -> Result<ControlFlow<()>> {
         let Some((model, request, insertion_ix)) = this.update(cx, |this, cx| {
@@ -4034,13 +4143,54 @@ impl Thread {
             return Ok(ControlFlow::Continue(()));
         };
 
-        Self::stream_compaction(
+        let result = Self::stream_compaction(
+            this,
+            event_stream,
+            cancellation_rx.clone(),
+            model.clone(),
+            request,
+            CompactionInsertion::Auto { insertion_ix },
+            cx,
+        )
+        .await;
+        let Err(error) = &result else {
+            return result;
+        };
+        let Some(failure) = error
+            .downcast_ref::<CompactionFailure>()
+            .filter(|failure| failure.can_defer())
+        else {
+            return result;
+        };
+        let (settings, recovery_settings) = cx.update(|cx| {
+            let agent = AgentSettings::get_global(cx);
+            (agent.auto_compact, agent.auto_recover)
+        });
+        if *cancellation_rx.borrow()
+            || !recovery.begin(FailureKind::Compaction, recovery_settings)?
+        {
+            return result;
+        }
+        let kind = failure.kind;
+        log::info!(target: "agent_compaction", "strategy=rebuild_prefix_preserving_request failure={kind:?}");
+        if recovery_settings.notify_on_recovery {
+            event_stream.send_retry(recovery.retry_status(
+                FailureKind::Compaction,
+                recovery_settings,
+                Duration::ZERO,
+            ));
+        }
+        Self::stream_managed_compaction(
             this,
             event_stream,
             cancellation_rx,
             model,
-            request,
-            CompactionInsertion::Auto { insertion_ix },
+            insertion_ix,
+            None,
+            settings,
+            recovery,
+            summary_requests,
+            None,
             cx,
         )
         .await
@@ -4062,19 +4212,26 @@ impl Thread {
         insertion_ix: usize,
         marker_id: Option<ClientUserMessageId>,
         settings: AutoCompactSettings,
+        recovery: &mut RecoveryState,
+        summary_requests: &mut u8,
+        validation: Option<&mut CompactionValidation>,
         cx: &mut AsyncApp,
     ) -> Result<ControlFlow<()>> {
-        let (provider, capacity) = cx.update(|cx| {
+        let (provider, capacity, recovery_settings) = cx.update(|cx| {
             let provider = LanguageModelRegistry::read_global(cx).provider_for_model(&model)?;
             let capacity = provider
                 .preflight_context_window(&model, cx)
                 .unwrap_or(model.max_token_count());
-            anyhow::Ok((provider, capacity))
+            anyhow::Ok((
+                provider,
+                capacity,
+                AgentSettings::get_global(cx).auto_recover,
+            ))
         })?;
-        let (budget, output_limit) = ContextBudget::for_summary(&model, capacity, settings)?;
-        let (first, protected_user, prompt_id) = this.read_with(cx, |this, _| {
+        let (budget, output_cap) = ContextBudget::for_summary(&model, capacity, settings)?;
+        let (first, protected_user, prompt_id, history_len) = this.read_with(cx, |this, _| {
             let first = latest_compaction_message_ix_before(&this.messages, insertion_ix)
-                .map_or(0, |ix| ix + 1);
+                .map_or(0, |index| index + 1);
             let user = this
                 .messages
                 .iter()
@@ -4083,48 +4240,93 @@ impl Thread {
                     Message::User(user) if !user.content.is_empty() => Some(user.id.clone()),
                     _ => None,
                 });
-            (first, user, this.prompt_id.clone())
+            (first, user, this.prompt_id.clone(), this.messages.len())
         })?;
+        let mut manual_validation = None;
+        if validation.is_none() {
+            if let Some((completion_model, request)) = this.read_with(cx, |this, cx| {
+                let completion_model = this.model()?.clone();
+                let mut request = this
+                    .build_completion_request(CompletionIntent::UserPrompt, cx)
+                    .log_err()?;
+                let tools = this.enabled_tools(cx);
+                request.tools = build_request_tools(&tools, cx);
+                request.messages = this.build_request_messages(tools.keys().cloned().collect(), cx);
+                Some((completion_model, request))
+            })? {
+                let completion_provider = cx.update(|cx| {
+                    LanguageModelRegistry::read_global(cx).provider_for_model(&completion_model)
+                })?;
+                let before = futures::select_biased! {
+                    _ = cancellation_rx.changed().fuse() => return Ok(ControlFlow::Break(())),
+                    count = count_request(completion_provider.as_ref(), &completion_model, &request, cx).fuse() => count,
+                };
+                let completion_capacity = cx
+                    .update(|cx| {
+                        completion_provider.preflight_context_window(&completion_model, cx)
+                    })
+                    .unwrap_or(completion_model.max_token_count());
+                let completion_budget = ContextBudget::for_completion(
+                    &completion_model,
+                    completion_capacity,
+                    &request,
+                    settings,
+                )?;
+                manual_validation = Some(CompactionValidation {
+                    model: completion_model,
+                    request,
+                    before,
+                    hard_input: completion_budget.hard_input,
+                    append_resume: false,
+                    approved: None,
+                });
+            }
+        }
+        let mut validation = validation.or(manual_validation.as_mut());
+
         let compaction_id = acp_thread::ContextCompactionId(Uuid::new_v4().to_string().into());
         event_stream.send_context_compaction(
             compaction_id.clone(),
             acp_thread::ContextCompactionStatus::InProgress,
         );
 
+        let recovery_start = recovery.total;
+        let mut started = 0;
+        let mut completed = 0;
+        let mut failed = 0;
         let result = async {
+            let mut policy = SummaryPolicy::new(settings, output_cap, capacity, validation.as_ref().map(|validation| validation.before.tokens));
             let mut start = first;
             let mut end = insertion_ix;
             let mut draft = None::<String>;
             let mut tool_excerpt_bytes = None;
-            let mut last_error = None;
-            // Cut between thread messages. An agent message owns all results for its calls.
-            for _ in 0..24 {
-                if *cancellation_rx.borrow() {
-                    return Ok(ControlFlow::Break(()));
+            let mut last_error = CompactionFailure::new(CompactionFailureKind::RetryLimit);
+            let mut recounted = None;
+            let mut adapted = false;
+            for probe in 1..=MAX_SUMMARY_PROBES {
+                if *cancellation_rx.borrow() || started >= MAX_SUMMARY_REQUESTS || *summary_requests >= MAX_SUMMARY_REQUESTS_PER_CYCLE {
+                    break;
                 }
+                let final_chunk = end == insertion_ix;
                 let request = this.read_with(cx, |this, cx| {
-                    if this.prompt_id != prompt_id {
+                    if this.prompt_id != prompt_id || this.messages.len() != history_len {
                         return None;
                     }
                     let mut request = this.build_compaction_request_with_policy(
                         end, &model, Some(settings), cx,
                     );
-                    request.max_output_tokens = Some(output_limit);
                     if let Some(draft) = &draft {
                         let instruction = request.messages.pop();
                         request.messages.truncate(1);
-                        request.messages.extend(
-                            CompactionInfo::Summary(draft.clone().into()).to_request(),
-                        );
+                        request.messages.extend(CompactionInfo::Summary(draft.clone().into()).to_request());
                         for message in this.messages.get(start..end)? {
                             request.messages.extend(message.to_request());
                         }
                         request.messages.extend(instruction);
                         remove_compaction_reasoning(&mut request);
                     }
-                    let reduced = tool_excerpt_bytes.is_none_or(|max_bytes| {
-                        bound_compaction_tool_results(&mut request, max_bytes)
-                    });
+                    policy.apply(&mut request, final_chunk);
+                    let reduced = tool_excerpt_bytes.is_none_or(|bytes| bound_compaction_tool_results(&mut request, bytes));
                     Some((request, reduced))
                 })?;
                 let Some((request, reduced)) = request else {
@@ -4133,59 +4335,151 @@ impl Thread {
                 if !reduced {
                     break;
                 }
-                let count = futures::select_biased! {
-                    _ = cancellation_rx.changed().fuse() => return Ok(ControlFlow::Break(())),
-                    count = count_request(provider.as_ref(), &model, &request, cx).fuse() => count,
+                let count = match recounted.take() {
+                    Some((previous, count)) if previous == request => count,
+                    _ => futures::select_biased! {
+                        _ = cancellation_rx.changed().fuse() => return Ok(ControlFlow::Break(())),
+                        count = count_request(provider.as_ref(), &model, &request, cx).fuse() => count,
+                    },
                 };
-                log::debug!(
-                    "Compaction preflight model={}/{} history={}..{} input={} ({}) budget={} summary_limit={} thinking={}",
-                    model.provider_id(), model.telemetry_id(), start, end, count.tokens, count.source,
-                    budget.input, output_limit, request.thinking_allowed,
-                );
-                if count.tokens <= budget.input {
+                let available_output = budget.available_output(count.tokens);
+                let mut model_output_failed = false;
+                if count.tokens <= budget.hard_input && policy.allowance <= available_output {
+                    started += 1;
+                    *summary_requests += 1;
+                    log::info!(target: "agent_compaction",
+                        "prompt={prompt_id} probe={probe} summary_request={started} model={}/{} history={start}..{end} input={} source={} capacity={capacity} target={} allowance={} thinking={}",
+                        model.provider_id(), model.telemetry_id(), count.tokens, count.source,
+                        if final_chunk { policy.target } else { policy.target.div_ceil(2) },
+                        policy.allowance, request.thinking_allowed,
+                    );
+                    let retry_request = request.clone();
                     let result = Self::generate_compaction_summary(
-                        this, cancellation_rx.clone(), &model,
-                        request, None, cx,
+                        this, cancellation_rx.clone(), &model, request,
+                        Some((&budget, count, policy.max_summary_bytes(final_chunk))), None, cx,
                     ).await;
                     match result {
                         Ok(None) => return Ok(ControlFlow::Break(())),
-                        Ok(Some(summary)) if end == insertion_ix => {
-                            return this.update(cx, |this, cx| {
-                                if prompt_id != this.prompt_id || *cancellation_rx.borrow() {
-                                    return ControlFlow::Break(());
+                        Ok(Some(summary)) if final_chunk => {
+                            if let Some(validation) = validation.as_deref_mut() {
+                                let Some(candidate) = this.read_with(cx, |this, _| {
+                                    if this.prompt_id != prompt_id || this.messages.len() != history_len {
+                                        return None;
+                                    }
+                                    this.preview_managed_compaction(
+                                        &validation.request, &summary, insertion_ix, protected_user.as_ref(),
+                                        validation.append_resume, recovery,
+                                    )
+                                })? else {
+                                    return Ok(ControlFlow::Break(()));
+                                };
+                                let primary_provider = cx.update(|cx| LanguageModelRegistry::read_global(cx).provider_for_model(&validation.model))?;
+                                let after = futures::select_biased! {
+                                    _ = cancellation_rx.changed().fuse() => return Ok(ControlFlow::Break(())),
+                                    count = count_request(primary_provider.as_ref(), &validation.model, &candidate, cx).fuse() => count,
+                                };
+                                let fits = after.tokens <= validation.hard_input;
+                                let reduced = productive(validation.before, after);
+                                log::info!(target: "agent_compaction",
+                                    "prompt={prompt_id} input_before={} ({}) input_after={} ({}) productive={reduced} hard_budget={} fits={fits}",
+                                    validation.before.tokens, validation.before.source, after.tokens, after.source, validation.hard_input);
+                                if fits && reduced {
+                                    validation.approved = Some((candidate, after));
+                                } else {
+                                    last_error = CompactionFailure::new(if reduced {
+                                        CompactionFailureKind::ReplacementTooLarge
+                                    } else {
+                                        CompactionFailureKind::NonProductiveSummary
+                                    });
+                                    model_output_failed = true;
                                 }
-                                event_stream.send_context_compaction_update(compaction_id.clone(), &summary);
-                                this.insert_compaction(
-                                    CompactionInsertion::Managed {
-                                        insertion_ix,
-                                        marker_id,
-                                        protected_user,
-                                    },
-                                    summary,
-                                    cx,
-                                );
-                                ControlFlow::Continue(())
-                            });
+                            }
+                            if !model_output_failed {
+                                completed += 1;
+                                return this.update(cx, |this, cx| {
+                                    if prompt_id != this.prompt_id || this.messages.len() != history_len || *cancellation_rx.borrow() {
+                                        return ControlFlow::Break(());
+                                    }
+                                    event_stream.send_context_compaction_update(compaction_id.clone(), &summary);
+                                    this.insert_compaction(CompactionInsertion::Managed {
+                                        insertion_ix, marker_id, protected_user,
+                                    }, summary, cx);
+                                    ControlFlow::Continue(())
+                                });
+                            }
                         }
                         Ok(Some(summary)) => {
+                            completed += 1;
                             draft = Some(summary);
                             start = end;
                             end = insertion_ix;
                             tool_excerpt_bytes = None;
+                            adapted = false;
                             continue;
                         }
-                        Err(error) if error.is::<InvalidCompactionSummary>() => last_error = Some(error),
-                        Err(error) if error.downcast_ref::<LanguageModelCompletionError>()
-                            .is_some_and(|error| matches!(error, LanguageModelCompletionError::ProviderRejection {
-                                category: ProviderErrorCategory::PromptTooLarge { .. }, ..
-                            })) => last_error = Some(error),
-                        Err(error) => return Err(error),
+                        Err(error) => {
+                            if let Some(provider_error) = error.downcast_ref::<LanguageModelCompletionError>()
+                                && let Some(kind) = FailureKind::from_provider_error(provider_error)
+                            {
+                                failed += 1;
+                                if started < MAX_SUMMARY_REQUESTS && Self::retry_provider_error(
+                                    this, event_stream, &mut cancellation_rx, recovery, recovery_settings,
+                                    kind, provider_error, "managed compaction", cx,
+                                ).await? {
+                                    // The provider retry uses the same prepared prefix and preserves any accepted draft.
+                                    recounted = Some((retry_request, count));
+                                    continue;
+                                }
+                                return Err(error);
+                            }
+                            match error.downcast::<CompactionFailure>() {
+                                Ok(error) if error.can_defer() => {
+                                    last_error = error;
+                                    model_output_failed = last_error.kind != CompactionFailureKind::ContextLimit;
+                                }
+                                Ok(error) => {
+                                    failed += 1;
+                                    return Err(error.into());
+                                }
+                                Err(error) => {
+                                    failed += 1;
+                                    return Err(error);
+                                }
+                            }
+                        }
                     }
+                    failed += 1;
                 } else {
-                    last_error = Some(anyhow!(
-                        "Compaction input is {} tokens ({}) and its input budget is {}",
-                        count.tokens, count.source, budget.input,
-                    ));
+                    last_error = CompactionFailure::new(CompactionFailureKind::ContextLimit);
+                }
+
+                if model_output_failed {
+                    log::warn!(target: "agent_compaction", "prompt={prompt_id} kind={:?} finish={} allowance={} generated={} input={} ({}) partial_summary_bytes={} reasoning_bytes={} summary_request={started}",
+                        last_error.kind, last_error.stop.unwrap_or("none"), last_error.output_limit.unwrap_or(policy.allowance),
+                        last_error.generated_tokens, count.tokens, count.source, last_error.text_bytes, last_error.reasoning_bytes);
+                    if started >= MAX_SUMMARY_REQUESTS {
+                        break;
+                    }
+                    match recovery.begin(FailureKind::Compaction, recovery_settings) {
+                        Ok(true) => {}
+                        Ok(false) => break,
+                        Err(limit) => {
+                            log::warn!(target: "agent_compaction", "prompt={prompt_id} {limit}");
+                            break;
+                        }
+                    }
+                    if recovery_settings.notify_on_recovery {
+                        event_stream.send_retry(recovery.retry_status(FailureKind::Compaction, recovery_settings, Duration::ZERO));
+                    }
+                    let changed = policy.shorten(last_error.kind, available_output);
+                    if !adapted && changed {
+                        adapted = true;
+                        log::info!(target: "agent_compaction", "prompt={prompt_id} strategy=shorter_handoff target={} allowance={}", policy.target, policy.allowance);
+                        continue;
+                    }
+                    if !settings.incremental_compaction && changed {
+                        continue;
+                    }
                 }
 
                 if !settings.incremental_compaction {
@@ -4194,6 +4488,7 @@ impl Thread {
                 let minimum_end = (start + 1).min(insertion_ix);
                 if end > minimum_end {
                     end = minimum_end + (end - minimum_end) / 2;
+                    log::info!(target: "agent_compaction", "prompt={prompt_id} strategy=smaller_history_prefix failure={:?} history={start}..{end}", last_error.kind);
                 } else if let Some(bytes) = tool_excerpt_bytes {
                     if bytes <= 256 {
                         break;
@@ -4202,15 +4497,74 @@ impl Thread {
                 } else {
                     tool_excerpt_bytes = Some((budget.input as usize / 4).clamp(256, 16384));
                 }
+                adapted = false;
             }
-            Err(last_error.unwrap_or_else(|| anyhow!("Compaction could not find a fitting prefix"))).context(
-                "Even the reduced compaction request could not produce a complete summary. \
-                 Try a larger compaction model or shorten the current message or attachments."
-            )
+            if *cancellation_rx.borrow() {
+                return Ok(ControlFlow::Break(()));
+            }
+            let message = format!(
+                "{last_error}. Summary requests: {started} started, {completed} completed, {failed} failed. Try a larger compaction model or shorten the current message or attachments."
+            );
+            Err(anyhow::Error::new(last_error).context(message))
         }.await;
 
+        log::info!(target: "agent_compaction", "prompt={prompt_id} summary_requests_started={started} summary_requests_completed={completed} summary_requests_failed={failed} committed={} recovery_attempts={}",
+            matches!(result, Ok(ControlFlow::Continue(()))), recovery.total.saturating_sub(recovery_start));
         Self::finish_compaction_status(event_stream, compaction_id, &result);
         result
+    }
+
+    fn preview_managed_compaction(
+        &self,
+        original: &LanguageModelRequest,
+        summary: &str,
+        insertion_ix: usize,
+        protected_user: Option<&ClientUserMessageId>,
+        append_resume: bool,
+        recovery: &RecoveryState,
+    ) -> Option<LanguageModelRequest> {
+        let mut request = original.clone();
+        let mut history = self.messages.clone();
+        let prefix = history.get(..insertion_ix)?;
+        let user_message_id = protected_user.filter(|protected| {
+            prefix.iter().any(|message| matches!(message.as_ref(), Message::User(user) if &user.id == *protected))
+        }).cloned();
+        history.insert(
+            insertion_ix,
+            Arc::new(Message::Compaction(CompactionInfo::SummaryWithUser {
+                summary: summary.into(),
+                user_message_id,
+            })),
+        );
+        if append_resume {
+            history.push(Arc::new(Message::Resume));
+        }
+        request.messages.truncate(1);
+        extend_request_history_until(&history, &mut request.messages, history.len());
+        if let Some(message) = request.messages.last_mut() {
+            message.cache = true;
+        }
+        if let Some(message) = &self.pending_message {
+            request.messages.extend(message.to_request());
+        }
+        recovery.add_instructions(&mut request);
+        // Keep the protected prompt verbatim, whether it is before or after the marker.
+        if let Some(protected_user) = protected_user {
+            let protected = self
+                .messages
+                .iter()
+                .find_map(|message| match message.as_ref() {
+                    Message::User(user) if &user.id == protected_user => Some(user.to_request()),
+                    _ => None,
+                })?;
+            if !request.messages.iter().any(|message| {
+                message.role == protected.role && message.content == protected.content
+            }) {
+                log::warn!(target: "agent_compaction", "Compaction candidate lost the protected user prompt");
+                return None;
+            }
+        }
+        Some(request)
     }
 
     async fn stream_compaction(
@@ -4233,6 +4587,7 @@ impl Thread {
                 cancellation_rx.clone(),
                 &model,
                 request,
+                None,
                 Some((&compaction_id, event_stream)),
                 cx,
             )
@@ -4271,6 +4626,7 @@ impl Thread {
         mut cancellation_rx: watch::Receiver<bool>,
         model: &LanguageModel,
         request: LanguageModelRequest,
+        managed_budget: Option<(&ContextBudget, InputCount, usize)>,
         live_updates: Option<(&acp_thread::ContextCompactionId, &ThreadEventStream)>,
         cx: &mut AsyncApp,
     ) -> Result<Option<String>> {
@@ -4287,17 +4643,37 @@ impl Thread {
                 .auto_recover
                 .stream_idle_timeout
         });
+        let requested_output = request.max_output_tokens;
+        let requires_stop = cx.update(|cx| provider.preflight_context_window(model, cx).is_some());
+        let classify_error = |error: LanguageModelCompletionError| -> anyhow::Error {
+            if matches!(
+                error,
+                LanguageModelCompletionError::ProviderRejection {
+                    category: ProviderErrorCategory::PromptTooLarge { .. },
+                    ..
+                }
+            ) {
+                let mut failure = CompactionFailure::new(CompactionFailureKind::ContextLimit);
+                failure.output_limit = requested_output;
+                failure.into()
+            } else {
+                error.into()
+            }
+        };
         let mut idle = recovery::idle_timer(timeout, cx);
         let mut stream = futures::select_biased! {
             _ = cancellation_rx.changed().fuse() => return Ok(None),
-            result = provider.stream_completion(model, request, cx).fuse() => result?,
+            result = provider.stream_completion(model, request, cx).fuse() => result.map_err(classify_error)?,
             _ = idle => return Err(recovery::idle_timeout_error(model).into()),
         };
         idle = recovery::idle_timer(timeout, cx);
 
         let mut summary = String::new();
-        let mut incomplete = false;
-        let mut stopped = false;
+        let mut failure = None;
+        let mut stop_reason = None;
+        let mut reasoning_bytes = 0usize;
+        let mut usage = TokenUsage::default();
+        let mut checked_at = 0;
         let mut usage_timeout = futures::future::Fuse::terminated();
         loop {
             let event = futures::select_biased! {
@@ -4310,25 +4686,41 @@ impl Thread {
                 break;
             };
             idle = recovery::idle_timer(timeout, cx);
-            match event? {
-                LanguageModelCompletionEvent::Text(text) if !stopped => {
+            if stop_reason.is_some() && event.is_err() {
+                break;
+            }
+            match event.map_err(classify_error)? {
+                LanguageModelCompletionEvent::Text(text) if stop_reason.is_none() => {
                     summary.push_str(&text);
+                    if let Some((_, _, max_bytes)) = managed_budget {
+                        if summary.len().saturating_sub(checked_at) >= 1024 {
+                            checked_at = summary.len();
+                            if strongly_repetitive(&summary) {
+                                failure = Some(CompactionFailureKind::RepetitiveOutput);
+                                break;
+                            }
+                        }
+                        if summary.len() > max_bytes {
+                            failure = Some(CompactionFailureKind::OversizedSummary);
+                            break;
+                        }
+                    }
                     if let Some((id, event_stream)) = live_updates {
                         event_stream.send_context_compaction_update(id.clone(), &text);
                     }
                 }
-                LanguageModelCompletionEvent::UsageUpdate(usage) => {
-                    this.update(cx, |this, _| this.accumulate_token_usage(usage))?;
-                    if stopped {
+                LanguageModelCompletionEvent::Thinking { text, .. } if stop_reason.is_none() => {
+                    reasoning_bytes = reasoning_bytes.saturating_add(text.len());
+                }
+                LanguageModelCompletionEvent::UsageUpdate(update) => {
+                    usage = usage + update;
+                    this.update(cx, |this, _| this.accumulate_token_usage(update))?;
+                    if stop_reason.is_some() {
                         break;
                     }
                 }
-                LanguageModelCompletionEvent::Stop(reason) if !stopped => {
-                    stopped = true;
-                    incomplete |= matches!(
-                        reason,
-                        StopReason::MaxTokens | StopReason::Refusal(_) | StopReason::ToolUse
-                    );
+                LanguageModelCompletionEvent::Stop(reason) if stop_reason.is_none() => {
+                    stop_reason = Some(reason);
                     usage_timeout = cx
                         .background_executor()
                         .timer(Duration::from_secs(2))
@@ -4336,18 +4728,76 @@ impl Thread {
                 }
                 LanguageModelCompletionEvent::MalformedToolCall
                 | LanguageModelCompletionEvent::ToolUse(_)
-                | LanguageModelCompletionEvent::ToolUseJsonParseError { .. } => incomplete = true,
+                | LanguageModelCompletionEvent::ToolUseJsonParseError { .. }
+                    if stop_reason.is_none() =>
+                {
+                    failure = Some(CompactionFailureKind::UnexpectedToolCall);
+                }
                 _ => {}
             }
         }
 
+        let (stop, terminal_failure) = match stop_reason {
+            Some(StopReason::MaxTokens) => {
+                let context_limit = managed_budget.is_some_and(|(budget, count, _)| {
+                    let usage = if total_input_tokens(usage) > 0 {
+                        usage
+                    } else {
+                        TokenUsage {
+                            input_tokens: count.tokens,
+                            ..usage
+                        }
+                    };
+                    budget.exhausted(usage, requested_output)
+                });
+                (
+                    Some("length"),
+                    Some(if context_limit {
+                        CompactionFailureKind::ContextLimit
+                    } else {
+                        CompactionFailureKind::GenerationLimit
+                    }),
+                )
+            }
+            Some(StopReason::Refusal(_)) => (Some("refusal"), Some(CompactionFailureKind::Refusal)),
+            Some(StopReason::ToolUse) => (
+                Some("tool_use"),
+                Some(CompactionFailureKind::UnexpectedToolCall),
+            ),
+            Some(StopReason::EndTurn) => (Some("end_turn"), None),
+            None => (
+                None,
+                requires_stop.then_some(CompactionFailureKind::UnexpectedStreamTermination),
+            ),
+        };
         let summary = summary.trim();
-        if incomplete || ends_in_tool_markup(summary, |_| false) {
-            return Err(InvalidCompactionSummary::Incomplete.into());
+        let kind = if terminal_failure == Some(CompactionFailureKind::Refusal) {
+            terminal_failure
+        } else {
+            failure.or(terminal_failure).or_else(|| {
+                if summary.is_empty() {
+                    Some(CompactionFailureKind::EmptySummary)
+                } else if ends_in_tool_markup(summary, |_| true) {
+                    Some(CompactionFailureKind::MalformedToolMarkup)
+                } else if managed_budget.is_some() && strongly_repetitive(summary) {
+                    Some(CompactionFailureKind::RepetitiveOutput)
+                } else {
+                    None
+                }
+            })
+        };
+        if let Some(kind) = kind {
+            return Err(CompactionFailure {
+                kind,
+                stop,
+                output_limit: requested_output,
+                generated_tokens: usage.output_tokens,
+                text_bytes: summary.len(),
+                reasoning_bytes,
+            }
+            .into());
         }
-        if summary.is_empty() {
-            return Err(InvalidCompactionSummary::Empty.into());
-        }
+        log::debug!(target: "agent_compaction", "summary_stream_end={stop:?} generated={} summary_bytes={} reasoning_bytes={reasoning_bytes}", usage.output_tokens, summary.len());
         Ok(Some(summary.to_owned()))
     }
 
@@ -5648,21 +6098,6 @@ impl Thread {
         };
 
         if policy.is_some() {
-            for message in &mut request.messages {
-                message.reasoning_details = None;
-                message.content.retain(|part| {
-                    !matches!(
-                        part,
-                        MessageContent::Thinking { .. } | MessageContent::RedactedThinking(_)
-                    )
-                });
-            }
-            request
-                .messages
-                .retain(|message| !message.content.is_empty());
-        }
-
-        if policy.is_some() {
             remove_compaction_reasoning(&mut request);
         }
         request.messages.push(LanguageModelRequestMessage {
@@ -5948,14 +6383,13 @@ fn take_text_within_byte_budget(text: String, remaining_bytes: &mut usize) -> Op
     if text.is_empty() { None } else { Some(text) }
 }
 
-/// Describes where a streamed compaction summary should land in the thread
-/// once it completes successfully.
-#[derive(Debug, thiserror::Error)]
-enum InvalidCompactionSummary {
-    #[error("Compaction produced an empty summary")]
-    Empty,
-    #[error("Compaction generation stopped before producing a complete summary")]
-    Incomplete,
+struct CompactionValidation {
+    model: LanguageModel,
+    request: LanguageModelRequest,
+    before: InputCount,
+    hard_input: u64,
+    append_resume: bool,
+    approved: Option<(LanguageModelRequest, InputCount)>,
 }
 
 fn remove_compaction_reasoning(request: &mut LanguageModelRequest) {
@@ -8379,6 +8813,356 @@ mod tests {
         model
     }
 
+    fn start_adaptive_compaction(
+        thread: &Entity<Thread>,
+        fake: &FakeLanguageModelProvider,
+        counts: &[u64],
+        output_cap: u64,
+        max_recoveries: u16,
+        incremental: bool,
+        cx: &mut TestAppContext,
+    ) -> mpsc::UnboundedReceiver<Result<ThreadEvent>> {
+        for &count in counts {
+            fake.queue_input_token_count(count);
+        }
+        cx.update(|cx| {
+            let mut agent = AgentSettings::get_global(cx).clone();
+            agent.auto_compact.generation_headroom = Some(16_384);
+            agent.auto_compact.safety_margin = Some(1024);
+            agent.auto_compact.compaction_max_output_tokens = Some(output_cap);
+            agent.auto_compact.incremental_compaction = incremental;
+            agent.auto_recover.max_consecutive_failures = max_recoveries;
+            AgentSettings::override_global(agent, cx);
+        });
+        let events = thread
+            .update(cx, |thread, cx| {
+                thread.messages.push(user_text_message(
+                    ClientUserMessageId::new(),
+                    "Original task",
+                ));
+                thread
+                    .messages
+                    .push(agent_text_message("Completed an important step"));
+                thread.send(
+                    ClientUserMessageId::new(),
+                    ["Protect my newest instructions exactly"],
+                    cx,
+                )
+            })
+            .unwrap();
+        cx.run_until_parked();
+        events
+    }
+
+    fn fail_summary_at_generation_limit(
+        fake: &FakeLanguageModelProvider,
+        model: &LanguageModel,
+        cx: &mut TestAppContext,
+    ) {
+        fake.send_last_text(model, "Partial handoff");
+        fake.send_last_event(
+            model,
+            LanguageModelCompletionEvent::Stop(StopReason::MaxTokens),
+        );
+        fake.send_last_event(
+            model,
+            LanguageModelCompletionEvent::UsageUpdate(TokenUsage {
+                input_tokens: 18_618,
+                output_tokens: 16_384,
+                ..Default::default()
+            }),
+        );
+        fake.end_last(model);
+        cx.run_until_parked();
+    }
+
+    #[gpui::test]
+    async fn test_preflight_adapts_to_reported_16384_token_summary_limit(cx: &mut TestAppContext) {
+        let (thread, _stream, fake) = setup_thread_for_test(cx).await;
+        let model = configure_preflight_for_test(&thread, &fake, cx);
+        let _events = start_adaptive_compaction(
+            &thread,
+            &fake,
+            &[65_519, 18_618, 18_700, 20_000],
+            16_384,
+            4,
+            true,
+            cx,
+        );
+
+        let first = fake.pending_completions().pop().unwrap();
+        assert_eq!(first.max_output_tokens, Some(16_384));
+        assert!(
+            request_texts_after_system(&first.messages)
+                .last()
+                .unwrap()
+                .contains("approximately 4096 tokens")
+        );
+        fail_summary_at_generation_limit(&fake, &model, cx);
+
+        let retry = fake.pending_completions().pop().unwrap();
+        assert_eq!(retry.intent, first.intent);
+        assert_eq!(retry.max_output_tokens, Some(16_384));
+        assert!(!retry.thinking_allowed);
+        assert_eq!(retry.thinking_effort, None);
+        let text = request_texts_after_system(&retry.messages);
+        assert!(text.last().unwrap().contains("approximately 2048 tokens"));
+        assert!(
+            text.last()
+                .unwrap()
+                .contains("Complete all essential sections first")
+        );
+        assert!(text.iter().all(|text| !text.contains("Partial handoff")));
+
+        finish_compaction(
+            &fake,
+            &model,
+            "The original task is in progress. One step completed.",
+            cx,
+        );
+        let request = fake.pending_completions().pop().unwrap();
+        assert!(request.thinking_allowed);
+        assert_eq!(request.max_output_tokens, None);
+        assert_eq!(fake.input_token_count_requests().last(), Some(&request));
+        assert!(
+            request_texts_after_system(&request.messages)
+                .iter()
+                .any(|text| text == "Protect my newest instructions exactly")
+        );
+        fake.end_last(&model);
+        cx.run_until_parked();
+    }
+
+    #[gpui::test]
+    async fn test_preflight_soft_limit_falls_back_to_recounted_capped_inference_through_cooldown(
+        cx: &mut TestAppContext,
+    ) {
+        let (thread, _stream, fake) = setup_thread_for_test(cx).await;
+        let model = configure_preflight_for_test(&thread, &fake, cx);
+        enable_echo_tool(&thread, cx);
+        let _events = start_adaptive_compaction(
+            &thread,
+            &fake,
+            &[65_519, 18_618, 65_519, 65_600, 65_600],
+            16_384,
+            0,
+            true,
+            cx,
+        );
+        fail_summary_at_generation_limit(&fake, &model, cx);
+        let resumed = fake.pending_completions().pop().unwrap();
+        assert_eq!(resumed.intent, Some(CompletionIntent::UserPrompt));
+        assert_eq!(resumed.max_output_tokens, Some(31_761));
+        assert_eq!(fake.input_token_count_requests().last(), Some(&resumed));
+        assert!(resumed.thinking_allowed);
+        thread.read_with(cx, |thread, _| {
+            assert!(thread.to_markdown().contains("Completed an important step"));
+            assert!(
+                !thread
+                    .messages
+                    .iter()
+                    .any(|message| matches!(message.as_ref(), Message::Compaction(_)))
+            );
+        });
+        finish_tool_round(&fake, &model, None, cx);
+        let after_tool = fake.pending_completions().pop().unwrap();
+        assert_eq!(after_tool.intent, Some(CompletionIntent::ToolResults));
+        assert_eq!(after_tool.max_output_tokens, Some(31_680));
+        assert!(after_tool.messages.iter().flat_map(|message| &message.content).any(|part| {
+            matches!(part, MessageContent::ToolResult(result) if result.tool_use_id == "echo".into())
+        }));
+        fake.end_last(&model);
+        cx.run_until_parked();
+    }
+
+    #[gpui::test]
+    async fn test_preflight_hard_limit_failed_compaction_preserves_history_and_never_infers(
+        cx: &mut TestAppContext,
+    ) {
+        let (thread, _stream, fake) = setup_thread_for_test(cx).await;
+        let model = configure_preflight_for_test(&thread, &fake, cx);
+        let events =
+            start_adaptive_compaction(&thread, &fake, &[81_000, 18_618], 16_384, 0, true, cx);
+        fail_summary_at_generation_limit(&fake, &model, cx);
+        assert!(fake.pending_completions().is_empty());
+        assert_eq!(fake.input_token_count_requests().len(), 2);
+        let errors = events
+            .filter_map(|event| async { event.err() })
+            .collect::<Vec<_>>()
+            .await;
+        let reason = errors.last().unwrap().to_string();
+        assert!(reason.contains("hard budget: 80896"));
+        assert!(reason.contains("generated=16384 tokens"));
+        assert!(reason.contains("1 started, 0 completed, 1 failed"));
+        thread.read_with(cx, |thread, _| {
+            assert!(thread.to_markdown().contains("Completed an important step"));
+            assert!(
+                !thread
+                    .messages
+                    .iter()
+                    .any(|message| matches!(message.as_ref(), Message::Compaction(_)))
+            );
+        });
+    }
+
+    #[gpui::test]
+    async fn test_preflight_soft_limit_fallback_rejects_an_unsafe_recount(cx: &mut TestAppContext) {
+        let (thread, _stream, fake) = setup_thread_for_test(cx).await;
+        let model = configure_preflight_for_test(&thread, &fake, cx);
+        let events = start_adaptive_compaction(
+            &thread,
+            &fake,
+            &[65_519, 18_618, 81_000],
+            16_384,
+            0,
+            true,
+            cx,
+        );
+        fail_summary_at_generation_limit(&fake, &model, cx);
+        assert!(fake.pending_completions().is_empty());
+        assert_eq!(fake.input_token_count_requests().len(), 3);
+        let errors = events
+            .filter_map(|event| async { event.err() })
+            .collect::<Vec<_>>()
+            .await;
+        assert!(
+            errors
+                .last()
+                .unwrap()
+                .to_string()
+                .contains("did not fit the verified context")
+        );
+    }
+
+    #[gpui::test]
+    async fn test_preflight_compaction_refusal_preserves_original_history(cx: &mut TestAppContext) {
+        let (thread, _stream, fake) = setup_thread_for_test(cx).await;
+        let model = configure_preflight_for_test(&thread, &fake, cx);
+        let events =
+            start_adaptive_compaction(&thread, &fake, &[65_519, 18_618], 16_384, 4, true, cx);
+        fake.send_last_event(
+            &model,
+            LanguageModelCompletionEvent::Stop(StopReason::Refusal(None)),
+        );
+        fake.end_last(&model);
+        cx.run_until_parked();
+        assert!(fake.pending_completions().is_empty());
+        assert_eq!(fake.input_token_count_requests().len(), 2);
+        let errors = events
+            .filter_map(|event| async { event.err() })
+            .collect::<Vec<_>>()
+            .await;
+        assert!(
+            errors
+                .last()
+                .unwrap()
+                .to_string()
+                .contains("refused the request")
+        );
+        thread.read_with(cx, |thread, _| {
+            assert!(thread.to_markdown().contains("Completed an important step"));
+            assert!(
+                !thread
+                    .messages
+                    .iter()
+                    .any(|message| matches!(message.as_ref(), Message::Compaction(_)))
+            );
+        });
+    }
+
+    #[gpui::test]
+    async fn test_preflight_compaction_does_not_commit_a_smaller_but_oversized_replacement(
+        cx: &mut TestAppContext,
+    ) {
+        let (thread, _stream, fake) = setup_thread_for_test(cx).await;
+        let model = configure_preflight_for_test(&thread, &fake, cx);
+        let events = start_adaptive_compaction(
+            &thread,
+            &fake,
+            &[94_427, 18_618, 85_000],
+            16_384,
+            0,
+            false,
+            cx,
+        );
+        finish_compaction(&fake, &model, "A shorter handoff", cx);
+        assert!(fake.pending_completions().is_empty());
+        let errors = events
+            .filter_map(|event| async { event.err() })
+            .collect::<Vec<_>>()
+            .await;
+        assert!(
+            errors
+                .last()
+                .unwrap()
+                .to_string()
+                .contains("still exceeds the normal model's hard input budget")
+        );
+        thread.read_with(cx, |thread, _| {
+            assert!(
+                !thread
+                    .messages
+                    .iter()
+                    .any(|message| matches!(message.as_ref(), Message::Compaction(_)))
+            );
+            assert!(!thread.to_markdown().contains("A shorter handoff"));
+        });
+    }
+
+    #[gpui::test]
+    async fn test_preflight_retries_empty_tool_call_and_repetitive_summaries(
+        cx: &mut TestAppContext,
+    ) {
+        let (thread, _stream, fake) = setup_thread_for_test(cx).await;
+        let model = configure_preflight_for_test(&thread, &fake, cx);
+        let _events = start_adaptive_compaction(
+            &thread,
+            &fake,
+            &[81_000, 18_618, 18_700, 18_650, 18_740, 19_000],
+            24_576,
+            4,
+            false,
+            cx,
+        );
+        fake.end_last(&model);
+        cx.run_until_parked();
+        let retry = fake.pending_completions().pop().unwrap();
+        assert!(
+            request_texts_after_system(&retry.messages)
+                .last()
+                .unwrap()
+                .contains("Begin directly with the handoff")
+        );
+        fake.send_last_event(&model, LanguageModelCompletionEvent::MalformedToolCall);
+        fake.end_last(&model);
+        cx.run_until_parked();
+
+        let retry = fake.pending_completions().pop().unwrap();
+        assert!(retry.tools.is_empty());
+        assert!(!retry.thinking_allowed);
+        assert!(
+            request_texts_after_system(&retry.messages)
+                .last()
+                .unwrap()
+                .contains("no tool syntax")
+        );
+        finish_compaction(&fake, &model, &"This repeated passage is long enough to constitute an unmistakable generation loop and contains no new findings.\n\n".repeat(4), cx);
+        let retry = fake.pending_completions().pop().unwrap();
+        assert!(
+            request_texts_after_system(&retry.messages)
+                .last()
+                .unwrap()
+                .contains("State each finding once")
+        );
+        finish_compaction(&fake, &model, "Useful final summary.", cx);
+        assert_eq!(
+            last_pending_intent(&fake),
+            Some(CompletionIntent::UserPrompt)
+        );
+        fake.end_last(&model);
+        cx.run_until_parked();
+    }
+
     #[gpui::test]
     async fn test_preflight_compacts_pending_prompt_despite_low_previous_usage(
         cx: &mut TestAppContext,
@@ -8441,7 +9225,7 @@ mod tests {
     async fn test_preflight_retries_transient_compaction_error(cx: &mut TestAppContext) {
         let (thread, _stream, fake) = setup_thread_for_test(cx).await;
         let model = configure_preflight_for_test(&thread, &fake, cx);
-        for count in [94_427, 28_000, 94_427, 28_000, 18_421] {
+        for count in [94_427, 28_000, 18_421] {
             fake.queue_input_token_count(count);
         }
         let mut events = thread
@@ -8483,7 +9267,7 @@ mod tests {
         finish_compaction(&fake, &model, "The old request was completed", cx);
         let request = fake.pending_completions().pop().unwrap();
         assert_eq!(request.intent, Some(CompletionIntent::UserPrompt));
-        assert_eq!(fake.input_token_count_requests().len(), 5);
+        assert_eq!(fake.input_token_count_requests().len(), 3);
         fake.send_last_text(&model, "Finished");
         fake.end_last(&model);
         cx.run_until_parked();
@@ -8675,6 +9459,25 @@ mod tests {
         assert!(second.messages.iter().flat_map(|message| &message.content).any(|part| {
             matches!(part, MessageContent::Text(text) if text.contains("Intermediate summary"))
         }));
+        fake.send_last_error(
+            &compaction_model,
+            LanguageModelCompletionError::from_http_status(
+                language_model::LanguageModelProviderName::new("Fake"),
+                http_client::StatusCode::SERVICE_UNAVAILABLE,
+                "Unavailable".into(),
+                Some(Duration::from_secs(2)),
+            ),
+        );
+        fake.end_last(&compaction_model);
+        cx.run_until_parked();
+        assert!(fake.pending_completions().is_empty());
+        cx.background_executor.advance_clock(Duration::from_secs(2));
+        cx.run_until_parked();
+        let retry = fake
+            .pending_completions_for(&compaction_model)
+            .pop()
+            .unwrap();
+        assert_eq!(retry, second);
         finish_compaction(&fake, &compaction_model, "Combined summary", cx);
 
         let normal = fake.pending_completions_for(&model).pop().unwrap();
@@ -8692,6 +9495,11 @@ mod tests {
     async fn test_preflight_stops_after_nonproductive_compaction(cx: &mut TestAppContext) {
         let (thread, _stream, fake) = setup_thread_for_test(cx).await;
         let model = configure_preflight_for_test(&thread, &fake, cx);
+        cx.update(|cx| {
+            let mut settings = AgentSettings::get_global(cx).clone();
+            settings.auto_recover.max_consecutive_failures = 0;
+            AgentSettings::override_global(settings, cx);
+        });
         for count in [94_427, 60_000, 94_427] {
             fake.queue_input_token_count(count);
         }
@@ -8704,6 +9512,15 @@ mod tests {
         cx.run_until_parked();
         finish_compaction(&fake, &model, "Nonproductive summary", cx);
         assert!(fake.pending_completions().is_empty());
+        thread.read_with(cx, |thread, _| {
+            assert!(thread.to_markdown().contains("older work"));
+            assert!(
+                !thread
+                    .messages
+                    .iter()
+                    .any(|message| matches!(message.as_ref(), Message::Compaction(_)))
+            );
+        });
         assert_eq!(fake.input_token_count_requests().len(), 3);
         let mut error = None;
         while let Some(event) = events.next().await {

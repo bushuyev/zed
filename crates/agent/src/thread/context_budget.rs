@@ -19,6 +19,7 @@ pub(super) struct InputCount {
 pub(super) struct ContextBudget {
     pub capacity: u64,
     pub input: u64,
+    pub hard_input: u64,
     pub margin: u64,
 }
 
@@ -62,6 +63,7 @@ impl ContextBudget {
         Ok(Self {
             capacity,
             input,
+            hard_input: hard_budget,
             margin,
         })
     }
@@ -77,7 +79,8 @@ impl ContextBudget {
         let output = settings
             .compaction_max_output_tokens
             .unwrap_or((capacity / 4).min(8192))
-            .min(model.max_output_tokens().unwrap_or(u64::MAX));
+            .min(model.max_output_tokens().unwrap_or(u64::MAX))
+            .min(capacity.saturating_sub(margin).saturating_sub(1));
         let input = capacity
             .saturating_sub(output)
             .saturating_sub(margin)
@@ -91,10 +94,17 @@ impl ContextBudget {
             Self {
                 capacity,
                 input,
+                hard_input: input_ceiling(model, capacity),
                 margin,
             },
             output,
         ))
+    }
+
+    pub fn available_output(&self, tokens: u64) -> u64 {
+        self.capacity
+            .saturating_sub(self.margin)
+            .saturating_sub(tokens)
     }
 
     pub fn exhausted(&self, usage: TokenUsage, output_limit: Option<u64>) -> bool {

@@ -7721,6 +7721,13 @@ async fn test_subagent_compaction_parent_cancellation(cx: &mut TestAppContext) {
 async fn test_subagent_compaction_error_propagation(cx: &mut TestAppContext) {
     for provider_error in [false, true] {
         let test = SubagentCompactionTest::new(cx).await;
+        if !provider_error {
+            cx.update(|cx| {
+                let mut settings = AgentSettings::get_global(cx).clone();
+                settings.auto_recover.enabled = false;
+                AgentSettings::override_global(settings, cx);
+            });
+        }
         let send = test.send("subagent task prompt", cx);
         test.tool_round(950_000, cx);
         let error = if provider_error {

@@ -187,6 +187,7 @@ pub struct AutoCompactSettings {
     pub max_compaction_attempts: u8,
     pub incremental_compaction: bool,
     pub compaction_max_output_tokens: Option<u64>,
+    pub compaction_target_summary_tokens: Option<u64>,
     pub disable_compaction_thinking: bool,
     pub recover_on_context_exhaustion: bool,
     pub max_recovery_attempts: u8,
@@ -238,6 +239,7 @@ impl Default for AutoCompactSettings {
             max_compaction_attempts: 4,
             incremental_compaction: true,
             compaction_max_output_tokens: None,
+            compaction_target_summary_tokens: None,
             disable_compaction_thinking: true,
             recover_on_context_exhaustion: true,
             max_recovery_attempts: 3,
@@ -902,6 +904,9 @@ impl Settings for AgentSettings {
                         .clamp(1, 16) as u8,
                     incremental_compaction: auto_compact.incremental_compaction.unwrap_or(true),
                     compaction_max_output_tokens: auto_compact.compaction_max_output_tokens,
+                    compaction_target_summary_tokens: auto_compact
+                        .compaction_target_summary_tokens
+                        .map(|tokens| tokens.max(1)),
                     disable_compaction_thinking: auto_compact
                         .disable_compaction_thinking
                         .unwrap_or(true),

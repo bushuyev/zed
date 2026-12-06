@@ -30,6 +30,7 @@ pub(super) enum FailureKind {
     Stream,
     Provider,
     Context,
+    Compaction,
 }
 
 impl FailureKind {
@@ -59,14 +60,14 @@ impl FailureKind {
         }
     }
 
-    fn enabled(self, settings: AutoRecoverSettings) -> bool {
+    pub(super) fn enabled(self, settings: AutoRecoverSettings) -> bool {
         settings.enabled
             && match self {
                 Self::MalformedToolCall | Self::UnknownTool => settings.recover_tool_calls,
                 Self::GenerationLimit => settings.recover_generation_exhaustion,
                 Self::Stream => settings.recover_stream_errors,
                 Self::Provider => settings.recover_provider_errors,
-                Self::Context => true,
+                Self::Context | Self::Compaction => true,
             }
     }
 
@@ -78,6 +79,7 @@ impl FailureKind {
             Self::Stream => "Model response stream interrupted or invalid",
             Self::Provider => "Temporary model provider failure",
             Self::Context => "Context limit reached",
+            Self::Compaction => "Context compaction needs another attempt",
         }
     }
 
@@ -95,6 +97,7 @@ impl FailureKind {
             Self::Stream | Self::Provider => {
                 "The previous response was interrupted by a provider or connection error. Continue from the latest confirmed state."
             }
+            Self::Compaction => "A compaction attempt could not finish.",
             Self::Context => {
                 "The previous response ran out of context and the conversation was compacted. Continue from the current state described in the summary."
             }
