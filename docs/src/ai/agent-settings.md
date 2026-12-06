@@ -84,6 +84,52 @@ The `threshold` value can be one of:
 
 You can compact a Zed Agent thread manually at any time by typing `/compact` in the Agent Panel message editor. For more on thread token usage and compaction behavior, see [Token Usage and Compaction](./agent-panel.md#token-usage).
 
+### Automatic recovery {#automatic-recovery}
+
+The built-in agent can retry interrupted responses and continue the same turn after malformed tool calls or a generation limit. It retains completed tool results and file edits. Incomplete invocations stay in the transcript with their recorded outcome, while the model gets a short instruction to continue using structured calls. A failed build, test, or command remains a tool result the agent can act on. Tool permissions and sandboxing apply to every new invocation.
+
+Temporary provider failures and interrupted streams use cancellable backoff. Zed honors `Retry-After` when the requested delay fits the configured maximum. If it exceeds that maximum, the agent reports the failure and lets you resume later. Confirmed context exhaustion uses [context compaction](#llama-cpp-context-recovery) with its own limit and shares the turn’s recovery budget. **Retry Generation** can resume a turn that stopped after exhausting its retries.
+
+All options are under `agent.auto_recover`.
+
+| Setting | Default | Effect |
+| --- | --- | --- |
+| `enabled` | `true` | Automatically retry recoverable failures, including context exhaustion if enabled in `auto_compact`. |
+| `max_consecutive_failures` | `4` | Maximum recovery attempts without a successful tool result. |
+| `max_total_attempts` | `100` | Maximum automatic recovery attempts in one turn, even when tools succeed between failures. |
+| `recover_tool_calls` | `true` | Request a corrected invocation for malformed, incomplete, duplicate, or unknown tool calls. |
+| `recover_generation_exhaustion` | `true` | Continue after a generation limit. |
+| `recover_stream_errors` | `true` | Retry interrupted or invalid streams. |
+| `recover_provider_errors` | `true` | Retry temporary HTTP and connection failures. |
+| `allow_disable_thinking` | `false` | Allow a request-local thinking override after repeated malformed responses or generation limits when the model supports it. |
+| `initial_backoff_ms` | `5000` | Initial retry delay before jitter for provider and stream failures. |
+| `max_backoff_ms` | `30000` | Maximum retry delay, including jitter and provider-requested waits. |
+| `stream_idle_timeout_ms` | `300000` | Time to wait for a request or stream without model events. Set `0` to disable the idle timeout. |
+| `notify_on_recovery` | `true` | Show recovery progress in the agent panel. |
+
+For a local model running unattended, you can increase the attempt limits and shorten the initial delay while keeping thinking at its normal setting.
+
+```json
+{
+  "agent": {
+    "auto_recover": {
+      "enabled": true,
+      "max_consecutive_failures": 5,
+      "max_total_attempts": 100,
+      "initial_backoff_ms": 1000,
+      "max_backoff_ms": 30000,
+      "allow_disable_thinking": false
+    },
+    "auto_compact": {
+      "enabled": true,
+      "threshold": "65%",
+      "generation_headroom": 32768,
+      "recover_on_context_exhaustion": true
+    }
+  }
+}
+```
+
 ### Preflight and recovery for llama.cpp {#llama-cpp-context-recovery}
 
 The native llama.cpp provider counts the pending request before inference, including tool definitions and results. The server counts the formatted request through `POST /v1/chat/completions/input_tokens`. If that endpoint is unavailable, Zed uses a conservative local estimate. The effective context window is the smaller of the configured limit and the runtime per-slot capacity when the server reports it.

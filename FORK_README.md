@@ -23,3 +23,5 @@ Open the **three-way merge editor** from the Git Panel or Project Diff to compar
 
 
 The Agent counts pending llama.cpp requests before inference, reserves room for generation, and can compact and resume after context exhaustion. It uses the same local model for normal reasoning and non-reasoning summaries. See [Preflight and recovery for llama.cpp](docs/src/ai/agent-settings.md#llama-cpp-context-recovery).
+
+The Agent also resumes the current turn after detectable malformed tool calls, generation limits, and temporary provider or stream failures. It keeps completed tool results, applies bounded and cancellable retries, and uses the existing context preflight before continuing. See [Automatic recovery](docs/src/ai/agent-settings.md#automatic-recovery).

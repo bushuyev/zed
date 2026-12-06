@@ -235,6 +235,35 @@ pub struct AutoCompactSettingsContent {
 
 #[with_fallible_options]
 #[derive(Clone, PartialEq, Serialize, Deserialize, JsonSchema, MergeFrom, Debug, Default)]
+pub struct AutoRecoverSettingsContent {
+    /// Attempt automatic recovery in the current turn.
+    pub enabled: Option<bool>,
+    /// Maximum retries without a successful tool result.
+    pub max_consecutive_failures: Option<u16>,
+    /// Maximum retries in a turn, including provider and context recovery.
+    pub max_total_attempts: Option<u16>,
+    /// Regenerate malformed, incomplete or undispatchable tool calls.
+    pub recover_tool_calls: Option<bool>,
+    /// Continue after the model reaches its generation limit.
+    pub recover_generation_exhaustion: Option<bool>,
+    /// Retry an interrupted or invalid completion stream.
+    pub recover_stream_errors: Option<bool>,
+    /// Retry temporary errors reported by the provider.
+    pub recover_provider_errors: Option<bool>,
+    /// Allow turning off thinking on a request after repeated model-output failures.
+    pub allow_disable_thinking: Option<bool>,
+    /// Base delay for transport and provider retries, in milliseconds.
+    pub initial_backoff_ms: Option<u64>,
+    /// Maximum automatic wait, including a provider's Retry-After.
+    pub max_backoff_ms: Option<u64>,
+    /// Abort a stalled request or stream after this many milliseconds without events. Zero disables it.
+    pub stream_idle_timeout_ms: Option<u64>,
+    /// Display recovery progress in the agent panel.
+    pub notify_on_recovery: Option<bool>,
+}
+
+#[with_fallible_options]
+#[derive(Clone, PartialEq, Serialize, Deserialize, JsonSchema, MergeFrom, Debug, Default)]
 pub struct AgentSettingsContent {
     /// Whether the Agent is enabled.
     ///
@@ -368,6 +397,8 @@ pub struct AgentSettingsContent {
     /// earlier messages to free up room in the model's context window once the
     /// context grows too large.
     pub auto_compact: Option<AutoCompactSettingsContent>,
+    /// Automatic retries and continuation for the built-in agent.
+    pub auto_recover: Option<AutoRecoverSettingsContent>,
     /// Whether to show thumb buttons for feedback in the agent panel.
     ///
     /// Default: true

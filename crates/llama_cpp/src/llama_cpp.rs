@@ -8,9 +8,15 @@ pub use language_model_core::chat_completion::{
     ChoiceDelta, FunctionChunk, ResponseMessageDelta, ResponseStreamError, ResponseStreamEvent,
     ResponseStreamResult, ToolCallChunk, Usage,
 };
+use language_model_core::{
+    LanguageModelCompletionError, LanguageModelProviderName, ProviderErrorCategory,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::time::Duration;
 use url::Url;
+
+pub const PROVIDER_NAME: LanguageModelProviderName = LanguageModelProviderName::new("llama.cpp");
 
 pub const LLAMA_CPP_API_URL: &str = "http://localhost:8080";
 
@@ -503,19 +509,6 @@ pub async fn count_input_tokens(
     Ok(Some(response.input_tokens))
 }
 
-#[derive(Debug)]
-pub struct ContextWindowExceeded {
-    pub prompt_tokens: Option<u64>,
-}
-
-impl std::fmt::Display for ContextWindowExceeded {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str("The request exceeds the llama.cpp context window")
-    }
-}
-
-impl std::error::Error for ContextWindowExceeded {}
-
 #[derive(Deserialize)]
 struct CompletionErrorPayload {
     #[serde(rename = "type")]
@@ -525,15 +518,29 @@ struct CompletionErrorPayload {
 }
 
 impl CompletionErrorPayload {
-    fn into_error(self) -> anyhow::Error {
-        if self.kind.as_deref() == Some("exceed_context_size_error") {
-            ContextWindowExceeded {
-                prompt_tokens: self.n_prompt_tokens,
-            }
-            .into()
-        } else {
-            anyhow!(self.message)
-        }
+    fn into_error(
+        self,
+        status: Option<http::StatusCode>,
+        retry_after: Option<Duration>,
+    ) -> LanguageModelCompletionError {
+        let category = match self.kind.as_deref() {
+            Some("exceed_context_size_error") => ProviderErrorCategory::PromptTooLarge {
+                tokens: self.n_prompt_tokens,
+            },
+            Some("unavailable_error") => ProviderErrorCategory::Overloaded,
+            Some("server_error") => ProviderErrorCategory::InternalServer,
+            _ => status.map_or(ProviderErrorCategory::Other, |status| {
+                ProviderErrorCategory::from_http_status(status, &self.message)
+            }),
+        };
+        LanguageModelCompletionError::from_provider_response(
+            PROVIDER_NAME,
+            status,
+            self.kind,
+            self.message,
+            retry_after,
+            category,
+        )
     }
 }
 
@@ -543,53 +550,82 @@ pub async fn stream_chat_completion(
     api_key: Option<&str>,
     request: ChatCompletionRequest,
     extra_headers: &CustomHeaders,
-) -> Result<BoxStream<'static, Result<ResponseStreamEvent>>> {
+) -> Result<
+    BoxStream<'static, Result<ResponseStreamEvent, LanguageModelCompletionError>>,
+    LanguageModelCompletionError,
+> {
     let request = chat_request(api_url, api_key, &request, extra_headers, "")?;
-    let mut response = client.send(request).await?;
-    if response.status().is_success() {
+    let host = request.uri().host().unwrap_or_default().to_owned();
+    let mut response =
+        client
+            .send(request)
+            .await
+            .map_err(|error| LanguageModelCompletionError::HttpSend {
+                provider: PROVIDER_NAME,
+                host,
+                error,
+            })?;
+    let read_error = |error| LanguageModelCompletionError::ApiReadResponseError {
+        provider: PROVIDER_NAME,
+        error,
+    };
+    let status = response.status();
+    if status.is_success() {
         let reader = BufReader::new(response.into_body());
-        Ok(
-            reader
-                .lines()
-                .take_while(|line| std::future::ready(line.as_deref().ok() != Some("data: [DONE]")))
-                .filter_map(|line| async move {
-                    match line {
-                        Ok(line) => {
-                            let line = line.strip_prefix("data: ")?;
-                            if line == "[DONE]" {
-                                None
-                            } else {
-                                match serde_json::from_str::<
-                                    ResponseStreamResult<CompletionErrorPayload>,
-                                >(line)
-                                {
-                                    Ok(ResponseStreamResult::Ok(response)) => Some(Ok(response)),
-                                    Ok(ResponseStreamResult::Err { error }) => {
-                                        Some(Err(error.into_error()))
-                                    }
-                                    Err(error) => Some(Err(anyhow!(error))),
-                                }
-                            }
+        Ok(reader
+            .lines()
+            .take_while(|line| {
+                std::future::ready(
+                    !line
+                        .as_deref()
+                        .ok()
+                        .and_then(|line| line.strip_prefix("data:"))
+                        .is_some_and(|data| data.trim() == "[DONE]"),
+                )
+            })
+            .filter_map(move |line| async move {
+                let line = match line {
+                    Ok(line) => line,
+                    Err(error) => return Some(Err(read_error(error))),
+                };
+                let data = line.strip_prefix("data:")?.trim_start();
+                Some(
+                    match serde_json::from_str::<ResponseStreamResult<CompletionErrorPayload>>(data)
+                    {
+                        Ok(ResponseStreamResult::Ok(response)) => Ok(response),
+                        Ok(ResponseStreamResult::Err { error }) => {
+                            Err(error.into_error(None, None))
                         }
-                        Err(error) => Some(Err(anyhow!(error))),
-                    }
-                })
-                .boxed(),
-        )
+                        Err(error) => Err(LanguageModelCompletionError::DeserializeResponse {
+                            provider: PROVIDER_NAME,
+                            error,
+                        }),
+                    },
+                )
+            })
+            .boxed())
     } else {
-        let mut body = String::new();
-        response.body_mut().read_to_string(&mut body).await?;
-        if let Ok(value) = serde_json::from_str::<Value>(&body) {
-            let error = value.get("error").unwrap_or(&value);
-            if let Ok(error) = CompletionErrorPayload::deserialize(error) {
-                return Err(error.into_error());
-            }
+        let retry_after = http_client::retry_after(response.headers());
+        let mut body = Vec::new();
+        // Keep the HTTP status even when a proxy supplies an unreadable error body.
+        if response
+            .body_mut()
+            .take(16_384)
+            .read_to_end(&mut body)
+            .await
+            .is_ok()
+            && let Ok(value) = serde_json::from_slice::<Value>(&body)
+            && let Ok(error) =
+                CompletionErrorPayload::deserialize(value.get("error").unwrap_or(&value))
+        {
+            return Err(error.into_error(Some(status), retry_after));
         }
-        anyhow::bail!(
-            "Failed to connect to llama.cpp API: {} {}",
-            response.status(),
-            body,
-        );
+        Err(LanguageModelCompletionError::from_http_status(
+            PROVIDER_NAME,
+            status,
+            format!("llama.cpp returned HTTP {status}"),
+            retry_after,
+        ))
     }
 }
 

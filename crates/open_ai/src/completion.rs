@@ -5,10 +5,11 @@ use http_client::StatusCode;
 use language_model_core::{
     CompactedContext, CompactionUpdate, LanguageModelCompletionError, LanguageModelCompletionEvent,
     LanguageModelCustomToolFormat, LanguageModelCustomToolGrammarSyntax, LanguageModelImage,
-    LanguageModelProviderId, LanguageModelRequest, LanguageModelRequestMessage,
-    LanguageModelRequestToolInput, LanguageModelToolChoice, LanguageModelToolResultContent,
-    LanguageModelToolUse, LanguageModelToolUseId, LanguageModelToolUseInput, MessageContent,
-    ProviderErrorCategory, Role, StopReason, TokenUsage, provider_name_for_id,
+    LanguageModelProviderId, LanguageModelProviderName, LanguageModelRequest,
+    LanguageModelRequestMessage, LanguageModelRequestToolInput, LanguageModelToolChoice,
+    LanguageModelToolResultContent, LanguageModelToolUse, LanguageModelToolUseId,
+    LanguageModelToolUseInput, MessageContent, ProviderErrorCategory, Role, StopReason, TokenUsage,
+    provider_name_for_id,
     util::{fix_streamed_json, parse_tool_arguments},
 };
 use std::sync::Arc;
@@ -772,6 +773,7 @@ pub struct OpenAiResponseEventMapper {
     current_message_phase: Option<String>,
     pending_stop_reason: Option<StopReason>,
     pending_compaction_items: usize,
+    provider_expecting_terminal_event: Option<LanguageModelProviderName>,
 }
 
 #[derive(Default)]
@@ -798,7 +800,13 @@ impl OpenAiResponseEventMapper {
             current_message_phase: None,
             pending_stop_reason: None,
             pending_compaction_items: 0,
+            provider_expecting_terminal_event: None,
         }
+    }
+
+    pub fn require_terminal_event(mut self, provider: LanguageModelProviderName) -> Self {
+        self.provider_expecting_terminal_event = Some(provider);
+        self
     }
 
     pub fn map_stream<E: Into<LanguageModelCompletionError> + 'static>(
@@ -806,12 +814,34 @@ impl OpenAiResponseEventMapper {
         events: BoxStream<'static, Result<ResponsesStreamEvent, E>>,
     ) -> impl Stream<Item = Result<LanguageModelCompletionEvent, LanguageModelCompletionError>>
     {
-        events.flat_map(move |event| {
-            futures::stream::iter(match event {
-                Ok(event) => self.map_event(event),
-                Err(error) => vec![Err(error.into())],
+        let mut terminated = false;
+        events
+            .map(Some)
+            .chain(futures::stream::iter([None]))
+            .flat_map(move |event| {
+                futures::stream::iter(match event {
+                    Some(Ok(event)) => {
+                        let mapped = self.map_event(event);
+                        terminated |= mapped.iter().any(|item| {
+                            matches!(item, Ok(LanguageModelCompletionEvent::Stop(_)) | Err(_))
+                        });
+                        mapped
+                    }
+                    Some(Err(error)) => {
+                        terminated = true;
+                        vec![Err(error.into())]
+                    }
+                    None if !terminated => self
+                        .provider_expecting_terminal_event
+                        .take()
+                        .map(|provider| {
+                            Err(LanguageModelCompletionError::StreamEndedUnexpectedly { provider })
+                        })
+                        .into_iter()
+                        .collect(),
+                    None => Vec::new(),
+                })
             })
-        })
     }
 
     pub fn map_event(
@@ -1025,15 +1055,25 @@ impl OpenAiResponseEventMapper {
                     }
                     self.pending_stop_reason = Some(stop_reason.clone());
                 }
-                if self.pending_stop_reason.is_none() {
-                    events.extend(self.emit_tool_calls_from_output(&response.output));
+                let unknown_interruption = self.provider_expecting_terminal_event.is_some()
+                    && !matches!(stop_reason, StopReason::MaxTokens | StopReason::Refusal(_));
+                if !unknown_interruption && self.pending_stop_reason.is_none() {
+                    events.extend(self.emit_tool_calls_from_output(&response.output, true));
                 }
                 if let Some(usage) = response.usage.as_ref() {
                     events.push(Ok(LanguageModelCompletionEvent::UsageUpdate(
                         token_usage_from_response_usage(usage),
                     )));
                 }
-                events.push(Ok(LanguageModelCompletionEvent::Stop(stop_reason)));
+                if unknown_interruption
+                    && let Some(provider) = self.provider_expecting_terminal_event.clone()
+                {
+                    events.push(Err(LanguageModelCompletionError::StreamEndedUnexpectedly {
+                        provider,
+                    }));
+                } else {
+                    events.push(Ok(LanguageModelCompletionEvent::Stop(stop_reason)));
+                }
                 events
             }
             ResponsesStreamEvent::Failed { response } => match response.error.as_ref() {
@@ -1154,7 +1194,7 @@ impl OpenAiResponseEventMapper {
         }
 
         if self.pending_stop_reason.is_none() {
-            events.extend(self.emit_tool_calls_from_output(&response.output));
+            events.extend(self.emit_tool_calls_from_output(&response.output, false));
         }
 
         if let Some(usage) = response.usage.as_ref() {
@@ -1171,9 +1211,23 @@ impl OpenAiResponseEventMapper {
     fn emit_tool_calls_from_output(
         &mut self,
         output: &[ResponseOutputItem],
+        incomplete_response: bool,
     ) -> Vec<Result<LanguageModelCompletionEvent, LanguageModelCompletionError>> {
         let mut events = Vec::new();
         for item in output {
+            if self.provider_expecting_terminal_event.is_some() {
+                let status = match item {
+                    ResponseOutputItem::FunctionCall(call) => call.status.as_deref(),
+                    ResponseOutputItem::CustomToolCall(call) => call.status.as_deref(),
+                    _ => continue,
+                };
+                if matches!(status, Some("incomplete" | "in_progress"))
+                    || (incomplete_response && status != Some("completed"))
+                {
+                    events.push(Ok(LanguageModelCompletionEvent::MalformedToolCall));
+                    continue;
+                }
+            }
             match item {
                 ResponseOutputItem::FunctionCall(function_call) => {
                     let Some(call_id) = function_call
@@ -1181,10 +1235,8 @@ impl OpenAiResponseEventMapper {
                         .clone()
                         .or_else(|| function_call.id.clone())
                     else {
-                        log::error!(
-                            "Function call item missing both call_id and id: {:?}",
-                            function_call
-                        );
+                        log::debug!("Function call item missing both call_id and id");
+                        events.push(Ok(LanguageModelCompletionEvent::MalformedToolCall));
                         continue;
                     };
                     let name: Arc<str> = Arc::from(function_call.name.clone().unwrap_or_default());
@@ -1231,11 +1283,8 @@ impl OpenAiResponseEventMapper {
             .clone()
             .or_else(|| custom_tool_call.id.clone())
         else {
-            log::error!(
-                "Custom tool call item missing both call_id and id: {:?}",
-                custom_tool_call
-            );
-            return Vec::new();
+            log::debug!("Custom tool call item missing both call_id and id");
+            return vec![Ok(LanguageModelCompletionEvent::MalformedToolCall)];
         };
         self.pending_stop_reason = Some(StopReason::ToolUse);
         let input = custom_tool_call.input.clone();

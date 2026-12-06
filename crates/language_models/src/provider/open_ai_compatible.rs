@@ -326,8 +326,9 @@ impl LanguageModelClient for OpenAiCompatibleLanguageModelProvider {
             };
             let completions = self.stream_chat_completion(&request_limiter, request, cx);
             let executor = cx.background_executor().clone();
+            let provider = self.name.clone();
             async move {
-                let mapper = ChatCompletionEventMapper::new();
+                let mapper = ChatCompletionEventMapper::new().require_finish_reason(provider);
                 Ok(language_model::stream_in_background(
                     mapper.map_stream(completions.await?).boxed(),
                     executor,
@@ -352,8 +353,10 @@ impl LanguageModelClient for OpenAiCompatibleLanguageModelProvider {
             let completions = self.stream_response(&request_limiter, request, cx);
             let compaction_state_owner = self.id.clone();
             let executor = cx.background_executor().clone();
+            let provider = self.name.clone();
             async move {
-                let mapper = OpenAiResponseEventMapper::new(compaction_state_owner);
+                let mapper = OpenAiResponseEventMapper::new(compaction_state_owner)
+                    .require_terminal_event(provider);
                 Ok(language_model::stream_in_background(
                     mapper.map_stream(completions.await?).boxed(),
                     executor,

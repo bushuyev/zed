@@ -1208,12 +1208,7 @@ pub async fn stream_completion(
                         )))
                     }
                     Err(error) => {
-                        log::error!(
-                            "Failed to parse OpenAI response into ResponseStreamResult: `{}`\n\
-                            Response: `{}`",
-                            error,
-                            value,
-                        );
+                        log::debug!("Invalid Chat Completions stream event from {provider_name}");
                         Some(Err(LanguageModelCompletionError::DeserializeResponse {
                             provider: provider_name,
                             error,
@@ -1353,10 +1348,7 @@ impl From<RequestError> for language_model_core::LanguageModelCompletionError {
                 body,
                 headers,
             } => {
-                let retry_after = headers
-                    .get(http_client::http::header::RETRY_AFTER)
-                    .and_then(|val| val.to_str().ok()?.parse::<u64>().ok())
-                    .map(std::time::Duration::from_secs);
+                let retry_after = http_client::retry_after(&headers);
 
                 if let Ok(error_response) = serde_json::from_str::<ResponseErrorEnvelope>(&body) {
                     let error = error_response.error;

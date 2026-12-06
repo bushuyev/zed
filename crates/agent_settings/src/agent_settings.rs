@@ -192,6 +192,41 @@ pub struct AutoCompactSettings {
     pub max_recovery_attempts: u8,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AutoRecoverSettings {
+    pub enabled: bool,
+    pub max_consecutive_failures: u16,
+    pub max_total_attempts: u16,
+    pub recover_tool_calls: bool,
+    pub recover_generation_exhaustion: bool,
+    pub recover_stream_errors: bool,
+    pub recover_provider_errors: bool,
+    pub allow_disable_thinking: bool,
+    pub initial_backoff: std::time::Duration,
+    pub max_backoff: std::time::Duration,
+    pub stream_idle_timeout: Option<std::time::Duration>,
+    pub notify_on_recovery: bool,
+}
+
+impl Default for AutoRecoverSettings {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            max_consecutive_failures: 4,
+            max_total_attempts: 100,
+            recover_tool_calls: true,
+            recover_generation_exhaustion: true,
+            recover_stream_errors: true,
+            recover_provider_errors: true,
+            allow_disable_thinking: false,
+            initial_backoff: std::time::Duration::from_secs(5),
+            max_backoff: std::time::Duration::from_secs(30),
+            stream_idle_timeout: Some(std::time::Duration::from_secs(300)),
+            notify_on_recovery: true,
+        }
+    }
+}
+
 impl Default for AutoCompactSettings {
     fn default() -> Self {
         Self {
@@ -270,6 +305,7 @@ pub struct AgentSettings {
     pub single_file_review: bool,
     pub model_parameters: Vec<LanguageModelParameters>,
     pub auto_compact: AutoCompactSettings,
+    pub auto_recover: AutoRecoverSettings,
     pub enable_feedback: bool,
     pub expand_edit_card: bool,
     pub expand_terminal_card: bool,
@@ -874,6 +910,54 @@ impl Settings for AgentSettings {
                         .unwrap_or(true),
                     max_recovery_attempts: auto_compact.max_recovery_attempts.unwrap_or(3).min(16)
                         as u8,
+                }
+            },
+            auto_recover: {
+                let defaults = AutoRecoverSettings::default();
+                let recovery = agent.auto_recover.unwrap_or_default();
+                let max_backoff = recovery.max_backoff_ms.map_or(defaults.max_backoff, |ms| {
+                    std::time::Duration::from_millis(ms.clamp(1, 300_000))
+                });
+                AutoRecoverSettings {
+                    enabled: recovery.enabled.unwrap_or(defaults.enabled),
+                    max_consecutive_failures: recovery
+                        .max_consecutive_failures
+                        .unwrap_or(defaults.max_consecutive_failures)
+                        .min(30),
+                    max_total_attempts: recovery
+                        .max_total_attempts
+                        .unwrap_or(defaults.max_total_attempts)
+                        .min(1000),
+                    recover_tool_calls: recovery
+                        .recover_tool_calls
+                        .unwrap_or(defaults.recover_tool_calls),
+                    recover_generation_exhaustion: recovery
+                        .recover_generation_exhaustion
+                        .unwrap_or(defaults.recover_generation_exhaustion),
+                    recover_stream_errors: recovery
+                        .recover_stream_errors
+                        .unwrap_or(defaults.recover_stream_errors),
+                    recover_provider_errors: recovery
+                        .recover_provider_errors
+                        .unwrap_or(defaults.recover_provider_errors),
+                    allow_disable_thinking: recovery
+                        .allow_disable_thinking
+                        .unwrap_or(defaults.allow_disable_thinking),
+                    initial_backoff: recovery
+                        .initial_backoff_ms
+                        .map_or(defaults.initial_backoff, |ms| {
+                            std::time::Duration::from_millis(ms.max(1))
+                        })
+                        .min(max_backoff),
+                    max_backoff,
+                    stream_idle_timeout: recovery
+                        .stream_idle_timeout_ms
+                        .map_or(defaults.stream_idle_timeout, |ms| {
+                            (ms > 0).then(|| std::time::Duration::from_millis(ms))
+                        }),
+                    notify_on_recovery: recovery
+                        .notify_on_recovery
+                        .unwrap_or(defaults.notify_on_recovery),
                 }
             },
             enable_feedback: agent.enable_feedback.unwrap(),

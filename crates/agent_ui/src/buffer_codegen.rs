@@ -1335,6 +1335,13 @@ impl CodegenAlternative {
                         }
                         return;
                     }
+                    Ok(LanguageModelCompletionEvent::MalformedToolCall) => {
+                        finish_with_status(
+                            CodegenStatus::Error(anyhow!("Malformed inline assistant tool call")),
+                            cx,
+                        );
+                        return;
+                    }
                     Ok(LanguageModelCompletionEvent::ToolUseJsonParseError {
                         tool_name,
                         json_parse_error,
@@ -1393,6 +1400,9 @@ impl CodegenAlternative {
                         Ok(LanguageModelCompletionEvent::UsageUpdate(token_usage)) => {
                             *last_token_usage.lock() = token_usage;
                             None
+                        }
+                        Ok(LanguageModelCompletionEvent::MalformedToolCall) => {
+                            Some(Err(anyhow!("Malformed inline assistant tool call").into()))
                         }
                         Ok(LanguageModelCompletionEvent::ToolUseJsonParseError {
                             tool_name,

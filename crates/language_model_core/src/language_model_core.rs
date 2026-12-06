@@ -54,6 +54,8 @@ pub enum LanguageModelCompletionEvent {
         data: String,
     },
     ToolUse(LanguageModelToolUse),
+    /// The provider could not produce a safely attributable tool invocation.
+    MalformedToolCall,
     ToolUseJsonParseError {
         id: LanguageModelToolUseId,
         tool_name: Arc<str>,

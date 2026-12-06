@@ -106,6 +106,7 @@ pub async fn collect_compaction_result(
             | LanguageModelCompletionEvent::RedactedThinking { .. }
             | LanguageModelCompletionEvent::ToolUse(_)
             | LanguageModelCompletionEvent::ToolUseJsonParseError { .. }
+            | LanguageModelCompletionEvent::MalformedToolCall
             | LanguageModelCompletionEvent::StartMessage { .. }
             | LanguageModelCompletionEvent::ReasoningDetails(_)
             | LanguageModelCompletionEvent::InputTransformations(_)

@@ -1,4 +1,5 @@
 mod context_budget;
+mod recovery;
 
 use crate::{
     ApplyCodeActionTool, AskUserTool, CodeActionStore, ContextServerRegistry, CopyPathTool,
@@ -21,12 +22,12 @@ use crate::sandboxing::{
 use agent_client_protocol::v2::schema as acp_v2;
 use agent_settings::{
     AgentProfileId, AgentProfileSettings, AgentSettings, AutoCompactSettings, AutoCompactThreshold,
-    COMPACTION_PROMPT, SUMMARIZE_THREAD_DETAILED_PROMPT, SUMMARIZE_THREAD_PROMPT, builtin_profiles,
+    AutoRecoverSettings, COMPACTION_PROMPT, SUMMARIZE_THREAD_DETAILED_PROMPT,
+    SUMMARIZE_THREAD_PROMPT, builtin_profiles,
 };
 use anyhow::{Context as _, Result, anyhow};
 use chrono::{DateTime, Local, Utc};
 use client::UserStore;
-use cloud_api_types::Plan;
 use collections::{HashMap, HashSet, IndexMap};
 use context_budget::{ContextBudget, InputCount, count_request};
 use fs::Fs;
@@ -36,7 +37,7 @@ use futures::{
     future::Shared,
     stream::FuturesUnordered,
 };
-use futures::{StreamExt, future::FusedFuture, stream};
+use futures::{StreamExt, stream};
 use gpui::{
     App, AppContext, AsyncApp, Context, Entity, EventEmitter, ReadGlobal as _, SharedString, Task,
     WeakEntity,
@@ -53,6 +54,7 @@ use language_model::{
 };
 use project::{Project, trusted_worktrees::TrustedWorktrees};
 use prompt_store::ProjectContext;
+use recovery::{FailureKind, RecoveryState, ends_in_tool_markup};
 use schemars::{JsonSchema, Schema};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -180,39 +182,6 @@ impl PromptId {
 impl std::fmt::Display for PromptId {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "{}", self.0)
-    }
-}
-
-pub(crate) const MAX_RETRY_ATTEMPTS: u8 = 4;
-pub(crate) const BASE_RETRY_DELAY: Duration = Duration::from_secs(5);
-
-#[derive(Debug, Clone, PartialEq)]
-enum RetryStrategy {
-    ExponentialBackoff,
-    FixedDelay { delay: Duration, max_attempts: u8 },
-}
-
-impl RetryStrategy {
-    fn delay_after(&self, error: &LanguageModelCompletionError, attempt: u8) -> Option<Duration> {
-        if attempt == 0 {
-            return None;
-        }
-        match self {
-            RetryStrategy::ExponentialBackoff => (attempt <= MAX_RETRY_ATTEMPTS)
-                .then(|| error.retry_delay(attempt as usize))
-                .flatten(),
-            RetryStrategy::FixedDelay {
-                delay,
-                max_attempts,
-            } => (attempt <= *max_attempts).then_some(*delay),
-        }
-    }
-
-    fn max_attempts(&self) -> u8 {
-        match self {
-            RetryStrategy::ExponentialBackoff => MAX_RETRY_ATTEMPTS,
-            RetryStrategy::FixedDelay { max_attempts, .. } => *max_attempts,
-        }
     }
 }
 
@@ -707,6 +676,12 @@ impl AgentMessage {
         };
         for chunk in &self.content {
             match chunk {
+                AgentMessageContent::Text(text)
+                    if self.quarantined_markup && ends_in_tool_markup(text, |_| true) => {}
+                AgentMessageContent::Thinking {
+                    text,
+                    signature: None,
+                } if self.quarantined_markup && ends_in_tool_markup(text, |_| true) => {}
                 AgentMessageContent::Text(text) => {
                     assistant_message
                         .content
@@ -726,7 +701,7 @@ impl AgentMessage {
                     );
                 }
                 AgentMessageContent::ToolUse(tool_use) => {
-                    if self.tool_results.contains_key(&tool_use.id) {
+                    if tool_use.is_input_complete && self.tool_results.contains_key(&tool_use.id) {
                         assistant_message
                             .content
                             .push(language_model::MessageContent::ToolUse(tool_use.clone()));
@@ -742,7 +717,23 @@ impl AgentMessage {
             reasoning_details: None,
         };
 
+        let incomplete_tools = self
+            .content
+            .iter()
+            .filter_map(|content| match content {
+                AgentMessageContent::ToolUse(call) if !call.is_input_complete => Some(&call.id),
+                _ => None,
+            })
+            .collect::<HashSet<_>>();
+        let mut interrupted = Vec::new();
         for tool_result in self.tool_results.values() {
+            if incomplete_tools.contains(&tool_result.tool_use_id) {
+                interrupted.push(format!(
+                    "The {} tool invocation was incomplete or malformed. Its recorded outcome follows. Inspect current state before repeating an operation with possible side effects.\n{}",
+                    tool_result.tool_name, tool_result.text_contents(),
+                ));
+                continue;
+            }
             let mut tool_result = tool_result.clone();
             // Surprisingly, the API fails if we return an empty string here.
             // It thinks we are sending a tool use without a tool result.
@@ -761,6 +752,14 @@ impl AgentMessage {
         if !user_message.content.is_empty() {
             messages.push(user_message);
         }
+        if !interrupted.is_empty() {
+            messages.push(LanguageModelRequestMessage {
+                role: Role::User,
+                content: interrupted.into_iter().map(Into::into).collect(),
+                cache: false,
+                reasoning_details: None,
+            });
+        }
         messages
     }
 }
@@ -770,6 +769,8 @@ pub struct AgentMessage {
     pub(crate) content: Vec<AgentMessageContent>,
     pub(crate) tool_results: IndexMap<LanguageModelToolUseId, LanguageModelToolResult>,
     pub(crate) reasoning_details: Option<Arc<serde_json::Value>>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) quarantined_markup: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -3115,12 +3116,19 @@ impl Thread {
                         event_stream.send_stop(acp_v2::StopReason::EndTurn);
                     }
                     Err(error) => {
-                        log::error!("Turn execution failed: {:?}", error);
+                        log::warn!(target: "agent_recovery", "prompt={prompt_id} outcome=failed");
                         match error.downcast::<CompletionError>() {
                             Ok(CompletionError::Refusal(_)) => {
                                 event_stream.send_stop(acp_v2::StopReason::Refusal);
-                                _ = this
-                                    .update(cx, |this, _| this.remove_messages_from(message_ix));
+                                _ = this.update(cx, |this, _| {
+                                    if !this.messages.iter().skip(message_ix).any(|message| {
+                                        message
+                                            .as_agent_message()
+                                            .is_some_and(|message| !message.tool_results.is_empty())
+                                    }) {
+                                        this.remove_messages_from(message_ix);
+                                    }
+                                });
                             }
                             Ok(CompletionError::MaxTokens) => {
                                 event_stream.send_stop(acp_v2::StopReason::MaxTokens);
@@ -3153,7 +3161,7 @@ impl Thread {
         mut cancellation_rx: watch::Receiver<bool>,
         cx: &mut AsyncApp,
     ) -> Result<()> {
-        let mut attempt = 0;
+        let mut recovery = RecoveryState::default();
         let mut intent = CompletionIntent::UserPrompt;
         let mut previous_preflight = None::<InputCount>;
         let mut compaction_attempts = 0;
@@ -3166,90 +3174,30 @@ impl Thread {
             if *cancellation_rx.borrow() {
                 return Ok(());
             }
-            match Self::perform_compaction_if_needed(
+            let recovery_settings = cx.update(|cx| AgentSettings::get_global(cx).auto_recover);
+            let compaction_result =
+                Self::perform_compaction_if_needed(this, event_stream, cancellation_rx.clone(), cx)
+                    .await;
+            if Self::retry_compaction_failure(
                 this,
                 event_stream,
-                cancellation_rx.clone(),
+                &mut cancellation_rx,
+                &mut recovery,
+                recovery_settings,
+                compaction_result,
+                "Automatic context compaction failed",
                 cx,
             )
-            .await
+            .await?
             {
-                // On success the telemetry event is deferred until the
-                // completion below reports usage, so we can record an
-                // accurate post-compaction context size (see
-                // `handle_completion_event`).
-                Ok(ControlFlow::Continue(())) => {}
-                Ok(ControlFlow::Break(())) => {
-                    this.update(cx, |this, _| {
-                        if &this.prompt_id == prompt_id {
-                            this.emit_compaction_telemetry_outcome("canceled", None);
-                        }
-                    })?;
-                    return Ok(());
-                }
-                Err(error) => {
-                    log::error!("Compaction failed: {}", error);
-                    let error_message = error.to_string();
-                    match error.downcast::<LanguageModelCompletionError>() {
-                        Ok(error) => {
-                            attempt += 1;
-                            match Self::retry_completion_error(
-                                this,
-                                event_stream,
-                                &mut cancellation_rx,
-                                error,
-                                attempt,
-                                cx,
-                            )
-                            .await
-                            {
-                                Ok(ControlFlow::Break(())) => {
-                                    this.update(cx, |this, _| {
-                                        if &this.prompt_id == prompt_id {
-                                            this.emit_compaction_telemetry_outcome(
-                                                "canceled", None,
-                                            );
-                                        }
-                                    })?;
-                                    return Ok(());
-                                }
-                                Ok(ControlFlow::Continue(())) => {
-                                    this.update(cx, |this, _| {
-                                        if let Some(telemetry) =
-                                            this.pending_compaction_telemetry.as_mut()
-                                        {
-                                            telemetry.retries += 1;
-                                        }
-                                    })?;
-                                    continue;
-                                }
-                                Err(retry_error) => {
-                                    this.update(cx, |this, _| {
-                                        this.emit_compaction_telemetry_outcome(
-                                            "failed",
-                                            Some(error_message),
-                                        )
-                                    })?;
-                                    return Err(
-                                        retry_error.context("Automatic context compaction failed")
-                                    );
-                                }
-                            }
-                        }
-                        Err(error) => {
-                            this.update(cx, |this, _| {
-                                this.emit_compaction_telemetry_outcome(
-                                    "failed",
-                                    Some(error_message),
-                                )
-                            })?;
-                            return Err(error.context("Automatic context compaction failed"));
-                        }
-                    }
-                }
+                continue;
             }
-
             if *cancellation_rx.borrow() {
+                this.update(cx, |this, _| {
+                    if &this.prompt_id == prompt_id {
+                        this.emit_compaction_telemetry_outcome("canceled", None);
+                    }
+                })?;
                 return Ok(());
             }
             // Re-read the model and refresh tools on each iteration so that
@@ -3263,7 +3211,17 @@ impl Thread {
                     .ok_or_else(|| anyhow!(NoModelConfiguredError))?;
                 let provider = LanguageModelRegistry::read_global(cx).provider_for_model(&model);
                 this.refresh_turn_tools(cx);
-                let request = this.build_completion_request(intent, cx)?;
+                let mut request = this.build_completion_request(intent, cx)?;
+                recovery.add_instructions(&mut request);
+                if recovery_settings.allow_disable_thinking
+                    && matches!(recovery.continuation, Some((FailureKind::MalformedToolCall | FailureKind::GenerationLimit, 3..)))
+                    && request.thinking_allowed
+                    && model.supports_disabling_thinking_at_effort(request.thinking_effort.as_deref())
+                {
+                    request.thinking_allowed = false;
+                    request.thinking_effort = None;
+                    log::info!(target: "agent_recovery", "Temporarily disabled thinking for a recovery request");
+                }
                 this.current_request_token_usage = TokenUsage::default();
                 anyhow::Ok((model, provider, request))
             })??;
@@ -3328,7 +3286,6 @@ impl Thread {
                         compaction_attempts < settings.max_compaction_attempts,
                         "The context still exceeds its budget after compaction. {diagnostic}"
                     );
-                    previous_preflight = Some(count);
                     let (compaction_model, insertion_ix) = this.update(cx, |this, cx| {
                         let compaction_model = this.compaction_model(cx)
                             .ok_or_else(|| anyhow!(NoModelConfiguredError))?;
@@ -3356,25 +3313,31 @@ impl Thread {
                         cx,
                     )
                     .await;
-                    match result {
-                        Ok(ControlFlow::Continue(())) => {}
-                        Ok(ControlFlow::Break(())) => return Ok(()),
-                        Err(error) => {
-                            this.update(cx, |this, _| {
-                                this.emit_compaction_telemetry_outcome(
-                                    "failed",
-                                    Some(error.to_string()),
-                                );
-                            })?;
-                            return Err(error.context(format!(
-                                "Context compaction with {compaction_model_name} failed. {diagnostic}"
-                            )));
-                        }
+                    let context = format!(
+                        "Context compaction with {compaction_model_name} failed. {diagnostic}"
+                    );
+                    if Self::retry_compaction_failure(
+                        this,
+                        event_stream,
+                        &mut cancellation_rx,
+                        &mut recovery,
+                        recovery_settings,
+                        result,
+                        &context,
+                        cx,
+                    )
+                    .await?
+                    {
+                        continue;
+                    }
+                    if *cancellation_rx.borrow() {
+                        return Ok(());
                     }
                     if force_compaction {
                         this.update(cx, |this, _| this.messages.push(Arc::new(Message::Resume)))?;
                         force_compaction = false;
                     }
+                    previous_preflight = Some(count);
                     compaction_attempts += 1;
                     continue;
                 }
@@ -3392,15 +3355,20 @@ impl Thread {
                 prompt_id = this.read_with(cx, |this, _| this.prompt_id.to_string())?,
                 model = model.telemetry_id(),
                 model_provider = model.provider_id().to_string(),
-                attempt
+                attempt = recovery.consecutive
             );
-
-            log::debug!("Calling model.stream_completion, attempt {}", attempt);
-
+            let has_tools = !request.tools.is_empty();
+            let provider_name = model.provider_id();
+            let mut idle = recovery::idle_timer(recovery_settings.stream_idle_timeout, cx);
             let events = match provider {
-                Ok(provider) => provider.stream_completion(&model, request, cx).await,
+                Ok(provider) => futures::select_biased! {
+                    _ = cancellation_rx.changed().fuse() => return Ok(()),
+                    response = provider.stream_completion(&model, request, cx).fuse() => response,
+                    _ = idle => Err(recovery::idle_timeout_error(&model)),
+                },
                 Err(error) => Err(error),
             };
+            idle = recovery::idle_timer(recovery_settings.stream_idle_timeout, cx);
             let (mut events, mut error) = match events {
                 Ok(events) => (events.fuse(), None),
                 Err(err) => (stream::empty().boxed().fuse(), Some(err)),
@@ -3410,7 +3378,10 @@ impl Thread {
             let mut early_tool_results: Vec<(usize, LanguageModelToolResult)> = Vec::new();
             let mut cancelled = false;
             let mut refusal_error = None;
-            let mut stopped_at_length = false;
+            let mut stop_reason = None;
+            let mut malformed_tool_call = false;
+            let mut unknown_tool = false;
+            let mut tool_inputs = HashMap::<LanguageModelToolUseId, (Arc<str>, bool)>::default();
             let mut usage_after_stop = false;
             let mut final_usage_timeout = futures::future::Fuse::terminated();
             loop {
@@ -3424,10 +3395,14 @@ impl Thread {
                         continue;
                     }
                     _ = final_usage_timeout => {
-                        log::debug!("Model sent a length stop without trailing usage");
+                        log::debug!("Model finished without trailing usage");
                         break;
                     }
                     event = events.next().fuse() => event,
+                    _ = idle => {
+                        error = Some(recovery::idle_timeout_error(&model));
+                        break;
+                    }
                     tool_result = futures::StreamExt::select_next_some(&mut tool_results) => {
                         let (owning_message_ix, tool_result) = tool_result;
                         let is_error = tool_result.is_error;
@@ -3459,7 +3434,11 @@ impl Thread {
 
                 // Collect all immediately available events to process as a batch
                 let mut batch = vec![first_event];
-                while let Some(event) = events.next().now_or_never().flatten() {
+                idle = recovery::idle_timer(recovery_settings.stream_idle_timeout, cx);
+                for _ in 1..64 {
+                    let Some(event) = events.next().now_or_never().flatten() else {
+                        break;
+                    };
                     batch.push(event);
                 }
 
@@ -3469,33 +3448,65 @@ impl Thread {
                     let mut batch_error = None;
 
                     for event in batch {
-                        if matches!(
-                            &event,
-                            Ok(LanguageModelCompletionEvent::Stop(StopReason::MaxTokens))
-                        ) {
-                            stopped_at_length = true;
-                            if final_usage_timeout.is_terminated() {
-                                final_usage_timeout = cx
-                                    .background_executor()
-                                    .timer(Duration::from_secs(2))
-                                    .fuse();
+                        if stop_reason.is_some() {
+                            if !matches!(&event, Ok(LanguageModelCompletionEvent::UsageUpdate(_))) {
+                                continue;
                             }
-                            continue;
-                        }
-                        if stopped_at_length {
-                            match &event {
-                                Ok(LanguageModelCompletionEvent::UsageUpdate(_)) => {
-                                    usage_after_stop = true
-                                }
-                                Err(_) => {
-                                    usage_after_stop = true;
-                                    continue;
-                                }
-                                _ => continue,
-                            }
+                            usage_after_stop = true;
                         }
                         match event {
                             Ok(event) => {
+                                match &event {
+                                    LanguageModelCompletionEvent::StartMessage { .. } if has_tools => {
+                                        malformed_tool_call |= this.quarantine_tool_markup();
+                                    }
+                                    LanguageModelCompletionEvent::Stop(reason) => {
+                                        stop_reason = Some(reason.clone());
+                                        final_usage_timeout = cx.background_executor()
+                                            .timer(Duration::from_secs(2)).fuse();
+                                        if matches!(reason, StopReason::MaxTokens) {
+                                            continue;
+                                        }
+                                    }
+                                    LanguageModelCompletionEvent::MalformedToolCall => {
+                                        malformed_tool_call = true;
+                                        continue;
+                                    }
+                                    LanguageModelCompletionEvent::ToolUse(call) => {
+                                        if !Self::accept_tool_fragment(
+                                            &mut tool_inputs, &call.id, &call.name, call.is_input_complete,
+                                        ) {
+                                            malformed_tool_call = true;
+                                            continue;
+                                        }
+                                        if this.tool(&call.name).is_none() {
+                                            unknown_tool |= call.is_input_complete;
+                                            if !call.is_input_complete {
+                                                continue;
+                                            }
+                                        }
+                                        if call.is_input_complete
+                                            && !matches!(&call.input, language_model::LanguageModelToolUseInput::Json(value) if value.is_object())
+                                        {
+                                            malformed_tool_call = true;
+                                            if let Some(task) = this.handle_tool_use_json_parse_error_event(
+                                                call.id.clone(), call.name.clone(), call.raw_input.as_str().into(),
+                                                "Tool arguments must be a JSON object".into(),
+                                                event_stream,
+                                            ) {
+                                                batch_tool_results.push(task);
+                                            }
+                                            continue;
+                                        }
+                                    }
+                                    LanguageModelCompletionEvent::ToolUseJsonParseError { id, tool_name, .. } => {
+                                        malformed_tool_call = true;
+                                        if !Self::accept_tool_fragment(&mut tool_inputs, id, tool_name, true) {
+                                            continue;
+                                        }
+                                    }
+                                    _ => {}
+                                }
                                 match this.handle_completion_event(
                                     event,
                                     event_stream,
@@ -3562,6 +3573,37 @@ impl Thread {
                 }
             })?;
 
+            let end_turn = tool_results.is_empty() && early_tool_results.is_empty();
+            let mut completed_tool = false;
+
+            for (owning_message_ix, tool_result) in early_tool_results {
+                completed_tool |= !tool_result.is_error;
+                Self::process_tool_result(
+                    this,
+                    event_stream,
+                    prompt_id,
+                    user_message_id,
+                    cx,
+                    owning_message_ix,
+                    tool_result,
+                )?;
+            }
+            while let Some((owning_message_ix, tool_result)) = tool_results.next().await {
+                completed_tool |= !tool_result.is_error;
+                Self::process_tool_result(
+                    this,
+                    event_stream,
+                    prompt_id,
+                    user_message_id,
+                    cx,
+                    owning_message_ix,
+                    tool_result,
+                )?;
+            }
+
+            if *cancellation_rx.borrow() {
+                return Ok(());
+            }
             if let Some(refusal_error) = refusal_error {
                 let maybe_fallback = this.update(cx, |this, cx| -> Option<LanguageModel> {
                     let current_model = refusal_fallback_model
@@ -3599,7 +3641,11 @@ impl Thread {
                     log::info!("Refusal fallback: retrying with {}", fallback.id().0);
                     let fallback_name = fallback.name().0;
                     this.update(cx, |this, cx| {
-                        this.pending_message = None;
+                        if end_turn {
+                            this.pending_message = None;
+                        } else {
+                            this.flush_pending_message(cx);
+                        }
                         this.set_model(fallback.clone(), cx);
                     })?;
                     event_stream.send_retry(acp_thread::RetryStatus {
@@ -3611,56 +3657,34 @@ impl Thread {
                         meta: Some(acp_thread::meta_with_refusal_fallback(&fallback_name)),
                     });
                     refusal_fallback_model = Some(fallback);
+                    if !end_turn {
+                        intent = CompletionIntent::ToolResults;
+                    }
                     continue;
                 }
                 log::info!("Request refused with no fallback model available");
                 return Err(refusal_error);
             }
 
-            let end_turn = tool_results.is_empty() && early_tool_results.is_empty();
-            let mut completed_tool = false;
-
-            for (owning_message_ix, tool_result) in early_tool_results {
-                completed_tool |= !tool_result.is_error;
-                Self::process_tool_result(
-                    this,
-                    event_stream,
-                    prompt_id,
-                    user_message_id,
-                    cx,
-                    owning_message_ix,
-                    tool_result,
-                )?;
+            let stopped_at_length = matches!(stop_reason, Some(StopReason::MaxTokens));
+            if has_tools {
+                malformed_tool_call |= tool_inputs.values().any(|(_, complete)| !complete)
+                    || (matches!(stop_reason, Some(StopReason::ToolUse)) && tool_inputs.is_empty());
             }
-            while let Some((owning_message_ix, tool_result)) = tool_results.next().await {
-                completed_tool |= !tool_result.is_error;
-                Self::process_tool_result(
-                    this,
-                    event_stream,
-                    prompt_id,
-                    user_message_id,
-                    cx,
-                    owning_message_ix,
-                    tool_result,
-                )?;
-            }
-
             this.update(cx, |this, cx| {
                 if &this.prompt_id == prompt_id {
+                    malformed_tool_call |= has_tools && this.quarantine_tool_markup();
                     this.flush_pending_message(cx);
-                    if !stopped_at_length
-                        && error.is_none()
-                        && this.title.is_none()
-                        && AgentSettings::get_global(cx).auto_generate_thread_titles
-                    {
-                        this.generate_title(cx);
-                    }
                 }
             })?;
 
             if cancelled || *cancellation_rx.borrow() {
-                log::debug!("Turn cancelled by user, exiting");
+                log::debug!(target: "agent_recovery", "Turn cancelled by user prompt={prompt_id}");
                 return Ok(());
+            }
+            if completed_tool {
+                recovery.progress();
+                recoveries = 0;
             }
 
             let usage = this.read_with(cx, |this, _| this.current_request_token_usage)?;
@@ -3676,7 +3700,9 @@ impl Thread {
             });
             if exhausted && let Some(budget) = &budget {
                 anyhow::ensure!(
-                    settings.enabled && settings.recover_on_context_exhaustion,
+                    recovery_settings.enabled
+                        && settings.enabled
+                        && settings.recover_on_context_exhaustion,
                     "The model exhausted its {}-token context. Automatic context recovery is disabled.",
                     budget.capacity
                 );
@@ -3693,7 +3719,16 @@ impl Thread {
                     budget.capacity.saturating_sub(input),
                     usage.output_tokens,
                 );
+                recovery.begin(FailureKind::Context, recovery_settings)?;
                 recoveries += 1;
+                recovery.continuation = Some((FailureKind::Context, recovery.consecutive));
+                if recovery_settings.notify_on_recovery {
+                    event_stream.send_retry(recovery.retry_status(
+                        FailureKind::Context,
+                        recovery_settings,
+                        Duration::ZERO,
+                    ));
+                }
                 log::info!(
                     "Context exhausted model={}/{} capacity={} input={} ({}) output={} rejected={} recovery={}",
                     model.provider_id(),
@@ -3713,82 +3748,251 @@ impl Thread {
                 };
                 continue;
             }
-            if stopped_at_length {
-                return Err(CompletionError::MaxTokens.into());
+            let failure = if stopped_at_length {
+                Some(FailureKind::GenerationLimit)
+            } else if let Some(error) = &error {
+                FailureKind::from_provider_error(error)
+            } else if malformed_tool_call {
+                Some(FailureKind::MalformedToolCall)
+            } else if unknown_tool {
+                Some(FailureKind::UnknownTool)
+            } else {
+                None
+            };
+            let end_at_boundary = this.update(cx, |this, _| this.end_turn_at_next_boundary())?;
+            if end_at_boundary {
+                log::debug!("Steering message queued, ending turn at message boundary");
+                return Ok(());
             }
-
             if let Some(error) = error {
-                attempt += 1;
-                match Self::retry_completion_error(
+                let Some(kind) = failure else {
+                    if let LanguageModelCompletionError::ProviderRejection {
+                        category: ProviderErrorCategory::PromptTooLarge { tokens },
+                        ..
+                    } = &error
+                    {
+                        this.update(cx, |this, cx| this.mark_token_limit_exceeded(*tokens, cx))?;
+                    }
+                    return Err(error.into());
+                };
+                if !Self::retry_provider_error(
                     this,
                     event_stream,
                     &mut cancellation_rx,
-                    error,
-                    attempt,
+                    &mut recovery,
+                    recovery_settings,
+                    kind,
+                    &error,
+                    "completion",
                     cx,
                 )
                 .await?
                 {
-                    ControlFlow::Break(_) => return Ok(()),
-                    ControlFlow::Continue(_) => {}
+                    return Err(error.into());
                 }
                 if *cancellation_rx.borrow() {
                     return Ok(());
                 }
-                this.update(cx, |this, _cx| {
-                    if let Some(Message::Agent(message)) = this.last_message() {
-                        if message.tool_results.is_empty() {
-                            intent = CompletionIntent::UserPrompt;
+                // Wake providers that require a user message after partial assistant text.
+                if end_turn {
+                    this.update(cx, |this, _| {
+                        if matches!(this.last_message(), Some(Message::Agent(_))) {
                             this.messages.push(Arc::new(Message::Resume));
                         }
+                    })?;
+                }
+                recovery.continuation = Some((kind, recovery.consecutive));
+            } else if let Some(kind) = failure {
+                if !recovery.begin(kind, recovery_settings)? {
+                    if stopped_at_length {
+                        return Err(CompletionError::MaxTokens.into());
+                    }
+                    anyhow::bail!(
+                        "{}. Automatic recovery is disabled. Completed work is preserved. You can resume this thread.",
+                        kind.description()
+                    );
+                }
+                log::info!(target: "agent_recovery",
+                    "prompt={prompt_id} provider={provider_name} model={} failure={kind:?} finish={stop_reason:?} malformed_tool_call={malformed_tool_call} input={} output={} retry={} total={} strategy=continue",
+                    model.telemetry_id(), total_input_tokens(usage), usage.output_tokens,
+                    recovery.consecutive, recovery.total);
+                recovery.continuation = Some((kind, recovery.consecutive));
+                if recovery_settings.notify_on_recovery {
+                    event_stream.send_retry(recovery.retry_status(
+                        kind,
+                        recovery_settings,
+                        Duration::ZERO,
+                    ));
+                }
+            } else {
+                if let Some((kind, _)) = recovery.continuation.take() {
+                    log::info!(target: "agent_recovery", "prompt={prompt_id} provider={provider_name} recovered={kind:?} total={}", recovery.total);
+                }
+                this.update(cx, |this, cx| {
+                    if this.title.is_none()
+                        && AgentSettings::get_global(cx).auto_generate_thread_titles
+                    {
+                        this.generate_title(cx);
                     }
                 })?;
-            } else if end_turn {
-                return Ok(());
-            } else {
-                let end_at_boundary =
-                    this.update(cx, |this, _| this.end_turn_at_next_boundary())?;
-                if end_at_boundary {
-                    log::debug!("Steering message queued, ending turn at message boundary");
+                if end_turn {
+                    log::debug!(target: "agent_recovery", "prompt={prompt_id} provider={provider_name} finish={stop_reason:?} outcome=completed");
                     return Ok(());
                 }
-                intent = CompletionIntent::ToolResults;
-                attempt = 0;
-                if completed_tool {
-                    recoveries = 0;
-                }
             }
+            intent = if end_turn {
+                CompletionIntent::UserPrompt
+            } else {
+                CompletionIntent::ToolResults
+            };
         }
     }
 
-    /// Computes the retry status for a failed completion, notifies listeners,
-    /// and waits out the backoff delay (or returns early if the turn is
-    /// cancelled while waiting). Returns an error if the completion is not
-    /// retryable or retries are exhausted.
-    async fn retry_completion_error(
+    async fn retry_provider_error(
         this: &WeakEntity<Self>,
         event_stream: &ThreadEventStream,
         cancellation_rx: &mut watch::Receiver<bool>,
-        error: LanguageModelCompletionError,
-        attempt: u8,
+        recovery: &mut RecoveryState,
+        settings: AutoRecoverSettings,
+        kind: FailureKind,
+        error: &LanguageModelCompletionError,
+        stage: &str,
         cx: &mut AsyncApp,
-    ) -> Result<ControlFlow<()>> {
-        let retry = this.update(cx, |this, cx| {
-            let user_store = this.user_store.read(cx);
-            this.handle_completion_error(error, attempt, user_store.plan(), cx)
-        })??;
-        let timer = cx.background_executor().timer(retry.duration);
-        event_stream.send_retry(retry);
-        futures::select! {
-            _ = timer.fuse() => {}
-            _ = cancellation_rx.changed().fuse() => {
-                if *cancellation_rx.borrow() {
-                    log::debug!("Turn cancelled during retry delay, exiting");
-                    return Ok(ControlFlow::Break(()));
-                }
-            }
+    ) -> Result<bool> {
+        if *cancellation_rx.borrow() {
+            return Ok(true);
         }
-        Ok(ControlFlow::Continue(()))
+        let (thread_id, plan_allows_retry) = this.read_with(cx, |this, cx| {
+            (
+                this.id.clone(),
+                this.model().is_some_and(|model| {
+                    model.provider_id() != ZED_CLOUD_PROVIDER_ID
+                        || this.user_store.read(cx).plan().is_some()
+                }),
+            )
+        })?;
+        if !plan_allows_retry
+            || !recovery.begin(kind, settings).map_err(|limit| {
+                // Keep the terminal diagnostics without printing the provider's raw response in logs.
+                limit.context(format!("Final error during {stage}: {error}"))
+            })?
+        {
+            return Ok(false);
+        }
+        let Some(delay) = recovery.backoff(error, settings) else {
+            anyhow::bail!(
+                "{}. The provider's requested retry delay exceeds the configured maximum. Completed work is preserved. You can resume this thread after waiting.",
+                kind.description()
+            );
+        };
+        log::info!(target: "agent_recovery", "thread={thread_id} failure={kind:?} phase={stage} retry={} total={} delay_ms={}", recovery.consecutive, recovery.total, delay.as_millis());
+        if settings.notify_on_recovery {
+            event_stream.send_retry(recovery.retry_status(kind, settings, delay));
+        }
+        let timer = cx.background_executor().timer(delay);
+        futures::select_biased! {
+            _ = cancellation_rx.changed().fuse() => {}
+            _ = timer.fuse() => {}
+        }
+        Ok(true)
+    }
+
+    async fn retry_compaction_failure(
+        this: &WeakEntity<Self>,
+        event_stream: &ThreadEventStream,
+        cancellation_rx: &mut watch::Receiver<bool>,
+        recovery: &mut RecoveryState,
+        settings: AutoRecoverSettings,
+        result: Result<ControlFlow<()>>,
+        context: &str,
+        cx: &mut AsyncApp,
+    ) -> Result<bool> {
+        let Err(error) = result else {
+            return Ok(false);
+        };
+        let retry = if let Some(provider_error) =
+            error.downcast_ref::<LanguageModelCompletionError>()
+            && let Some(kind) = FailureKind::from_provider_error(provider_error)
+        {
+            Self::retry_provider_error(
+                this,
+                event_stream,
+                cancellation_rx,
+                recovery,
+                settings,
+                kind,
+                provider_error,
+                "compaction",
+                cx,
+            )
+            .await
+        } else {
+            Ok(false)
+        };
+        if matches!(retry, Ok(true)) {
+            this.update(cx, |this, _| {
+                if let Some(telemetry) = this.pending_compaction_telemetry.as_mut() {
+                    telemetry.retries += 1;
+                }
+            })?;
+            return Ok(true);
+        }
+        this.update(cx, |this, _| {
+            this.emit_compaction_telemetry_outcome("failed", Some(context.to_owned()));
+        })?;
+        retry.map_err(|error| error.context(context.to_owned()))?;
+        Err(error.context(context.to_owned()))
+    }
+
+    fn accept_tool_fragment(
+        inputs: &mut HashMap<LanguageModelToolUseId, (Arc<str>, bool)>,
+        id: &LanguageModelToolUseId,
+        name: &Arc<str>,
+        complete: bool,
+    ) -> bool {
+        let id_text = id.to_string();
+        if id_text.is_empty()
+            || id_text
+                .chars()
+                .any(|character| character.is_whitespace() || character.is_control())
+        {
+            log::debug!(target: "agent_recovery", "Rejected tool call with invalid identity");
+            return false;
+        }
+        let (expected, already_complete) = inputs
+            .entry(id.clone())
+            .or_insert_with(|| (name.clone(), false));
+        if *already_complete
+            || expected != name
+            || name.is_empty()
+            || !name
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
+        {
+            *already_complete = true;
+            log::debug!(target: "agent_recovery", "Rejected invalid, duplicate, or conflicting tool call fragment");
+            return false;
+        }
+        *already_complete = complete;
+        true
+    }
+
+    fn quarantine_tool_markup(&mut self) -> bool {
+        let Some(message) = self.pending_message.as_ref() else {
+            return false;
+        };
+        let leaked = message.content.iter().any(|content| match content {
+            AgentMessageContent::Text(text)
+            | AgentMessageContent::Thinking {
+                text,
+                signature: None,
+            } => ends_in_tool_markup(text, |name| self.tool(name).is_some()),
+            _ => false,
+        });
+        if leaked && let Some(message) = self.pending_message.as_mut() {
+            message.quarantined_markup = true;
+        }
+        leaked
     }
 
     fn preflight_capacity(&self, model: &LanguageModel, cx: &App) -> Option<u64> {
@@ -4078,10 +4282,18 @@ impl Thread {
         this.update(cx, |this, _| {
             this.current_request_token_usage = TokenUsage::default()
         })?;
+        let timeout = cx.update(|cx| {
+            AgentSettings::get_global(cx)
+                .auto_recover
+                .stream_idle_timeout
+        });
+        let mut idle = recovery::idle_timer(timeout, cx);
         let mut stream = futures::select_biased! {
             _ = cancellation_rx.changed().fuse() => return Ok(None),
             result = provider.stream_completion(model, request, cx).fuse() => result?,
+            _ = idle => return Err(recovery::idle_timeout_error(model).into()),
         };
+        idle = recovery::idle_timer(timeout, cx);
 
         let mut summary = String::new();
         let mut incomplete = false;
@@ -4092,10 +4304,12 @@ impl Thread {
                 _ = cancellation_rx.changed().fuse() => return Ok(None),
                 _ = usage_timeout => break,
                 event = stream.next().fuse() => event,
+                _ = idle => return Err(recovery::idle_timeout_error(model).into()),
             };
             let Some(event) = event else {
                 break;
             };
+            idle = recovery::idle_timer(timeout, cx);
             match event? {
                 LanguageModelCompletionEvent::Text(text) if !stopped => {
                     summary.push_str(&text);
@@ -4111,18 +4325,24 @@ impl Thread {
                 }
                 LanguageModelCompletionEvent::Stop(reason) if !stopped => {
                     stopped = true;
-                    incomplete = matches!(reason, StopReason::MaxTokens | StopReason::Refusal(_));
+                    incomplete |= matches!(
+                        reason,
+                        StopReason::MaxTokens | StopReason::Refusal(_) | StopReason::ToolUse
+                    );
                     usage_timeout = cx
                         .background_executor()
                         .timer(Duration::from_secs(2))
                         .fuse();
                 }
+                LanguageModelCompletionEvent::MalformedToolCall
+                | LanguageModelCompletionEvent::ToolUse(_)
+                | LanguageModelCompletionEvent::ToolUseJsonParseError { .. } => incomplete = true,
                 _ => {}
             }
         }
 
         let summary = summary.trim();
-        if incomplete {
+        if incomplete || ends_in_tool_markup(summary, |_| false) {
             return Err(InvalidCompactionSummary::Incomplete.into());
         }
         if summary.is_empty() {
@@ -4198,7 +4418,11 @@ impl Thread {
         owning_message_ix: usize,
         tool_result: LanguageModelToolResult,
     ) -> Result<(), anyhow::Error> {
-        log::debug!("Tool finished {:?}", tool_result);
+        log::debug!(
+            "Tool finished id={} failed={}",
+            tool_result.tool_use_id,
+            tool_result.is_error
+        );
 
         event_stream.update_tool_call_fields(
             &scoped_tool_call_id(owning_message_ix, &tool_result.tool_use_id),
@@ -4217,7 +4441,7 @@ impl Thread {
         );
         this.update(cx, |this, cx| {
             // A cancelled turn can finish its tools after a successor has started.
-            if &this.prompt_id == prompt_id {
+            if &this.prompt_id == prompt_id && owning_message_ix == this.messages.len() {
                 this.pending_message()
                     .tool_results
                     .insert(tool_result.tool_use_id.clone(), tool_result);
@@ -4261,56 +4485,6 @@ impl Thread {
         Ok(())
     }
 
-    fn handle_completion_error(
-        &mut self,
-        error: LanguageModelCompletionError,
-        attempt: u8,
-        plan: Option<Plan>,
-        cx: &mut Context<Self>,
-    ) -> Result<acp_thread::RetryStatus> {
-        if let LanguageModelCompletionError::ProviderRejection {
-            category: ProviderErrorCategory::PromptTooLarge { tokens },
-            ..
-        } = &error
-        {
-            self.mark_token_limit_exceeded(*tokens, cx);
-        }
-
-        let Some(model) = self.model() else {
-            return Err(anyhow!(error));
-        };
-
-        let auto_retry = if model.provider_id() == ZED_CLOUD_PROVIDER_ID {
-            plan.is_some()
-        } else {
-            true
-        };
-
-        if !auto_retry {
-            return Err(anyhow!(error));
-        }
-
-        let Some(strategy) = Self::retry_strategy_for(&error) else {
-            return Err(anyhow!(error));
-        };
-
-        let Some(delay) = strategy.delay_after(&error, attempt) else {
-            return Err(anyhow!(error));
-        };
-        let delay = crate::jitter_retry_delay(delay);
-
-        log::debug!("Retry attempt {attempt} with delay {delay:?}");
-
-        Ok(acp_thread::RetryStatus {
-            last_error: error.to_string().into(),
-            attempt: attempt as usize,
-            max_attempts: strategy.max_attempts() as usize,
-            started_at: Instant::now(),
-            duration: delay,
-            meta: None,
-        })
-    }
-
     /// A helper method that's called on every streamed completion event.
     /// Returns an optional tool result task, which the main agentic loop will
     /// send back to the model when it resolves.
@@ -4321,7 +4495,10 @@ impl Thread {
         cancellation_rx: watch::Receiver<bool>,
         cx: &mut Context<Self>,
     ) -> Result<Option<Task<(usize, LanguageModelToolResult)>>> {
-        log::trace!("Handling streamed completion event: {:?}", event);
+        log::trace!(
+            "Handling streamed completion event: {:?}",
+            std::mem::discriminant(&event)
+        );
         use LanguageModelCompletionEvent::*;
 
         match event {
@@ -4361,8 +4538,6 @@ impl Thread {
                     raw_input,
                     json_parse_error,
                     event_stream,
-                    cancellation_rx,
-                    cx,
                 ));
             }
             UsageUpdate(usage) => {
@@ -4391,7 +4566,11 @@ impl Thread {
             }
             Stop(StopReason::MaxTokens) => return Err(CompletionError::MaxTokens.into()),
             Stop(StopReason::ToolUse | StopReason::EndTurn) => {}
-            Started | Queued { .. } | Compaction(_) | InputTransformations(_) => {}
+            Started
+            | Queued { .. }
+            | Compaction(_)
+            | InputTransformations(_)
+            | MalformedToolCall => {}
         }
 
         Ok(None)
@@ -4662,8 +4841,6 @@ impl Thread {
         raw_input: Arc<str>,
         json_parse_error: String,
         event_stream: &ThreadEventStream,
-        cancellation_rx: watch::Receiver<bool>,
-        cx: &mut Context<Self>,
     ) -> Option<Task<(usize, LanguageModelToolResult)>> {
         let owning_message_ix = self.messages.len();
         let tool_use = LanguageModelToolUse {
@@ -4671,7 +4848,7 @@ impl Thread {
             name: tool_name,
             raw_input: raw_input.to_string(),
             input: language_model::LanguageModelToolUseInput::Json(serde_json::json!({})),
-            is_input_complete: true,
+            is_input_complete: false,
             thought_signature: None,
         };
         self.send_or_update_tool_use(
@@ -4681,48 +4858,25 @@ impl Thread {
             owning_message_ix,
             event_stream,
         );
-
-        let tool = self.tool(tool_use.name.as_ref());
-
-        let Some(tool) = tool else {
-            let content = format!("No tool named {} exists", tool_use.name);
-            return Some(Task::ready((
-                owning_message_ix,
-                LanguageModelToolResult {
-                    content: vec![LanguageModelToolResultContent::Text(Arc::from(content))],
-                    tool_use_id: tool_use.id,
-                    tool_name: tool_use.name,
-                    is_error: true,
-                    output: None,
-                },
-            )));
-        };
-
         let error_message = format!("Error parsing input JSON: {json_parse_error}");
-
-        if tool.supports_input_streaming()
-            && let Some(mut sender) = self
-                .running_turn
-                .as_mut()?
-                .streaming_tool_inputs
-                .remove(&tool_use.id)
+        if let Some(mut sender) = self
+            .running_turn
+            .as_mut()
+            .and_then(|turn| turn.streaming_tool_inputs.remove(&tool_use.id))
         {
             sender.send_invalid_json(error_message);
             return None;
         }
-
-        log::debug!("Running tool {}. Received invalid JSON", tool_use.name);
-        let tool_input = ToolInput::invalid_json(error_message);
-        Some(self.run_tool(
-            tool,
-            tool_input,
-            tool_use.id,
-            tool_use.name,
+        Some(Task::ready((
             owning_message_ix,
-            event_stream,
-            cancellation_rx,
-            cx,
-        ))
+            LanguageModelToolResult {
+                tool_use_id: tool_use.id,
+                tool_name: tool_use.name,
+                is_error: true,
+                content: vec![error_message.clone().into()],
+                output: Some(serde_json::Value::String(error_message)),
+            },
+        )))
     }
 
     fn send_or_update_tool_use(
@@ -5538,58 +5692,6 @@ impl Thread {
 
     fn advance_prompt_id(&mut self) {
         self.prompt_id = PromptId::new();
-    }
-
-    fn retry_strategy_for(error: &LanguageModelCompletionError) -> Option<RetryStrategy> {
-        use LanguageModelCompletionError::*;
-
-        match error {
-            // A rejection with no status (e.g. a content-policy rejection
-            // like `cyber_policy`) is permanent: retrying sends the same
-            // request and gets the same answer. A rejection with a
-            // non-retryable status (auth, payload too large, ...) is
-            // permanent for the same reason. Otherwise, honor the
-            // provider's requested delay when it gave one, and fall back to
-            // exponential backoff when it didn't.
-            ProviderRejection { retry_after, .. } => {
-                if !error.is_transient() {
-                    return None;
-                }
-                Some(match retry_after {
-                    Some(delay) => RetryStrategy::FixedDelay {
-                        delay: *delay,
-                        max_attempts: MAX_RETRY_ATTEMPTS,
-                    },
-                    None => RetryStrategy::ExponentialBackoff,
-                })
-            }
-            ApiReadResponseError { .. } | HttpSend { .. } | DeserializeResponse { .. } => {
-                Some(RetryStrategy::FixedDelay {
-                    delay: BASE_RETRY_DELAY,
-                    max_attempts: 3,
-                })
-            }
-            // Retrying these errors definitely shouldn't help.
-            NoApiKey { .. } => None,
-            // These errors might be transient, so retry them
-            SerializeRequest { .. } | BuildRequestBody { .. } | StreamEndedUnexpectedly { .. } => {
-                Some(RetryStrategy::FixedDelay {
-                    delay: BASE_RETRY_DELAY,
-                    max_attempts: 1,
-                })
-            }
-            // Retrying won't help until the user consents to data retention
-            // or switches models.
-            DataRetentionConsentRequired { .. } => None,
-            // Retrying won't help until the thread picks another model.
-            ModelUnavailable { .. } => None,
-            // `Other` includes mid-stream mapping failures that can be caused by
-            // a transient malformed or interrupted provider event.
-            Other(..) => Some(RetryStrategy::FixedDelay {
-                delay: BASE_RETRY_DELAY,
-                max_attempts: 2,
-            }),
-        }
     }
 }
 
@@ -8336,6 +8438,65 @@ mod tests {
     }
 
     #[gpui::test]
+    async fn test_preflight_retries_transient_compaction_error(cx: &mut TestAppContext) {
+        let (thread, _stream, fake) = setup_thread_for_test(cx).await;
+        let model = configure_preflight_for_test(&thread, &fake, cx);
+        for count in [94_427, 28_000, 94_427, 28_000, 18_421] {
+            fake.queue_input_token_count(count);
+        }
+        let mut events = thread
+            .update(cx, |thread, cx| {
+                thread
+                    .messages
+                    .push(user_text_message(ClientUserMessageId::new(), "old request"));
+                thread.messages.push(agent_text_message("old response"));
+                thread.send(
+                    ClientUserMessageId::new(),
+                    ["Keep my exact instructions"],
+                    cx,
+                )
+            })
+            .unwrap();
+        cx.run_until_parked();
+
+        assert_eq!(
+            fake.pending_completions()[0].intent,
+            Some(CompletionIntent::ThreadContextSummarization)
+        );
+        fake.send_last_error(
+            &model,
+            LanguageModelCompletionError::from_http_status(
+                language_model::LanguageModelProviderName::new("Fake"),
+                http_client::StatusCode::SERVICE_UNAVAILABLE,
+                "Unavailable".into(),
+                Some(Duration::from_secs(2)),
+            ),
+        );
+        fake.end_last(&model);
+        cx.run_until_parked();
+        cx.background_executor.advance_clock(Duration::from_secs(2));
+        cx.run_until_parked();
+        assert_eq!(
+            fake.pending_completions()[0].intent,
+            Some(CompletionIntent::ThreadContextSummarization)
+        );
+        finish_compaction(&fake, &model, "The old request was completed", cx);
+        let request = fake.pending_completions().pop().unwrap();
+        assert_eq!(request.intent, Some(CompletionIntent::UserPrompt));
+        assert_eq!(fake.input_token_count_requests().len(), 5);
+        fake.send_last_text(&model, "Finished");
+        fake.end_last(&model);
+        cx.run_until_parked();
+        let events = events.by_ref().collect::<Vec<_>>().await;
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event, Ok(ThreadEvent::Retry(_))))
+        );
+        assert!(events.iter().all(Result::is_ok));
+    }
+
+    #[gpui::test]
     async fn test_preflight_large_tool_result_is_not_replayed(cx: &mut TestAppContext) {
         let (thread, _stream, fake) = setup_thread_for_test(cx).await;
         let model = configure_preflight_for_test(&thread, &fake, cx);
@@ -10304,14 +10465,16 @@ mod tests {
         finish_compaction(&fake, &model, "summary", cx);
 
         let final_request = fake.pending_completions().pop().unwrap();
+        let texts = request_texts_after_system(&final_request.messages);
         assert_eq!(
-            request_texts_after_system(&final_request.messages),
-            vec![
+            &texts[..3],
+            &[
                 "old user".to_string(),
                 summary_request_text("summary"),
-                "new prompt".to_string(),
+                "new prompt".to_string()
             ]
         );
+        assert!(texts[3].starts_with("Agent recovery:"));
     }
 
     #[gpui::test]
@@ -10987,7 +11150,7 @@ mod tests {
             "This content was flagged as potentially violating our terms of use."
         );
 
-        assert!(Thread::retry_strategy_for(&error).is_none());
+        assert!(FailureKind::from_provider_error(&error).is_none());
     }
 
     #[test]
@@ -11000,7 +11163,7 @@ mod tests {
             "invalid x-api-key".to_string(),
             None,
         );
-        assert!(Thread::retry_strategy_for(&error).is_none());
+        assert!(FailureKind::from_provider_error(&error).is_none());
     }
 
     #[test]
@@ -11015,75 +11178,38 @@ mod tests {
         );
 
         assert_eq!(
-            Thread::retry_strategy_for(&error),
-            Some(RetryStrategy::ExponentialBackoff)
+            FailureKind::from_provider_error(&error),
+            Some(FailureKind::Provider)
         );
     }
 
     #[test]
-    fn test_retry_strategy_uses_exponential_backoff_without_retry_after() {
-        for status in [
-            http_client::StatusCode::TOO_MANY_REQUESTS,
-            http_client::StatusCode::INTERNAL_SERVER_ERROR,
-            http_client::StatusCode::SERVICE_UNAVAILABLE,
-            http_client::StatusCode::from_u16(529).unwrap(),
-        ] {
-            let error = LanguageModelCompletionError::from_http_status(
-                language_model::LanguageModelProviderName::new("Anthropic"),
-                status,
-                "upstream failure".to_string(),
-                None,
-            );
-            let strategy = Thread::retry_strategy_for(&error)
-                .unwrap_or_else(|| panic!("expected a retry strategy for status {status}"));
-            assert_eq!(
-                strategy,
-                RetryStrategy::ExponentialBackoff,
-                "status {status} should use exponential backoff when no retry_after is given"
-            );
-            assert_eq!(strategy.delay_after(&error, 0), None);
-            assert_eq!(
-                strategy.delay_after(&error, 1),
-                Some(BASE_RETRY_DELAY),
-                "first retry should use the base delay"
-            );
-            assert_eq!(
-                strategy.delay_after(&error, 2),
-                Some(BASE_RETRY_DELAY * 2),
-                "second retry should double the delay"
-            );
-            assert_eq!(
-                strategy.delay_after(&error, MAX_RETRY_ATTEMPTS + 1),
-                None,
-                "retrying should stop once attempts are exhausted"
-            );
-        }
-    }
-
-    #[test]
-    fn test_retry_strategy_honors_retry_after_with_a_fixed_delay() {
-        let retry_after = Duration::from_secs(3);
+    fn test_provider_recovery_honors_retry_after_and_the_maximum_delay() {
+        let delay = Duration::from_secs(3);
         let error = LanguageModelCompletionError::from_http_status(
             language_model::LanguageModelProviderName::new("Anthropic"),
             http_client::StatusCode::TOO_MANY_REQUESTS,
             "rate limited".to_string(),
-            Some(retry_after),
+            Some(delay),
         );
-        let strategy = Thread::retry_strategy_for(&error).expect("429 should retry");
+        let mut recovery = RecoveryState::default();
+        let settings = AutoRecoverSettings::default();
         assert_eq!(
-            strategy,
-            RetryStrategy::FixedDelay {
-                delay: retry_after,
-                max_attempts: MAX_RETRY_ATTEMPTS,
-            }
+            FailureKind::from_provider_error(&error),
+            Some(FailureKind::Provider)
         );
-        // The delay stays fixed across attempts, unlike exponential backoff.
-        assert_eq!(strategy.delay_after(&error, 1), Some(retry_after));
+        assert!(recovery.begin(FailureKind::Provider, settings).unwrap());
+        assert_eq!(recovery.backoff(&error, settings), Some(delay));
         assert_eq!(
-            strategy.delay_after(&error, MAX_RETRY_ATTEMPTS),
-            Some(retry_after)
+            recovery.backoff(
+                &error,
+                AutoRecoverSettings {
+                    max_backoff: Duration::from_secs(1),
+                    ..settings
+                }
+            ),
+            None
         );
-        assert_eq!(strategy.delay_after(&error, MAX_RETRY_ATTEMPTS + 1), None);
     }
 
     #[gpui::test]
@@ -11150,7 +11276,7 @@ mod tests {
                         AgentMessageContent::ToolUse(missing_tool_use),
                     ],
                     tool_results,
-                    reasoning_details: None,
+                    ..Default::default()
                 })));
 
                 thread.replay(cx)
@@ -11523,11 +11649,9 @@ mod tests {
         let raw_input: Arc<str> = Arc::from("{invalid json");
         let json_parse_error = "expected value at line 1 column 1".to_string();
 
-        let (_cancellation_tx, cancellation_rx) = watch::channel(false);
-
         let (_owning_message_ix, result) = cx
             .update(|cx| {
-                thread.update(cx, |thread, cx| {
+                thread.update(cx, |thread, _| {
                     // Call the function under test
                     thread
                         .handle_tool_use_json_parse_error_event(
@@ -11536,8 +11660,6 @@ mod tests {
                             raw_input.clone(),
                             json_parse_error,
                             &event_stream,
-                            cancellation_rx,
-                            cx,
                         )
                         .unwrap()
                 })
@@ -11568,7 +11690,7 @@ mod tests {
                         assert_eq!(tool_use.id, tool_use_id);
                         assert_eq!(tool_use.name, tool_name);
                         assert_eq!(tool_use.raw_input, raw_input.to_string());
-                        assert!(tool_use.is_input_complete);
+                        assert!(!tool_use.is_input_complete);
                         // Should fall back to empty object for invalid JSON
                         assert_eq!(
                             tool_use.input,

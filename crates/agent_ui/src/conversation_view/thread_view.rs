@@ -4073,13 +4073,18 @@ impl ThreadView {
         let next_attempt_in = state
             .duration
             .saturating_sub(Instant::now().saturating_duration_since(state.started_at));
-        if next_attempt_in.is_zero() {
+        if next_attempt_in.is_zero() && !state.duration.is_zero() {
             return None;
         }
 
         let next_attempt_in_secs = next_attempt_in.as_secs() + 1;
 
-        let retry_message = if state.max_attempts == 1 {
+        let retry_message = if state.duration.is_zero() {
+            format!(
+                "Continuing the current turn (attempt {} of {}).",
+                state.attempt, state.max_attempts,
+            )
+        } else if state.max_attempts == 1 {
             if next_attempt_in_secs == 1 {
                 "Retrying. Next attempt in 1 second.".to_string()
             } else {

@@ -29,8 +29,8 @@ use language_model::{
     CompletionIntent, LanguageModelCompletionError, LanguageModelCompletionEvent, LanguageModelId,
     LanguageModelImageExt, LanguageModelName, LanguageModelProviderId, LanguageModelProviderName,
     LanguageModelRegistry, LanguageModelRequest, LanguageModelRequestMessage,
-    LanguageModelToolResult, LanguageModelToolUse, MessageContent, ProviderErrorCategory, Role,
-    StopReason, TokenUsage, fake_provider::FakeLanguageModelProvider,
+    LanguageModelToolResult, LanguageModelToolUse, MessageContent, Role, StopReason, TokenUsage,
+    fake_provider::FakeLanguageModelProvider,
 };
 use pretty_assertions::assert_eq;
 use project::{
@@ -54,6 +54,7 @@ use std::{
 };
 use util::path;
 
+mod recovery;
 pub(crate) mod test_tools;
 use test_tools::*;
 
@@ -4872,7 +4873,7 @@ async fn test_send_retry_finishes_tool_calls_on_error(cx: &mut TestAppContext) {
         )));
     let completion = fake.pending_completions().pop().unwrap();
     assert_eq!(
-        completion.messages[1..],
+        completion.messages[1..completion.messages.len() - 1],
         vec![
             LanguageModelRequestMessage {
                 role: Role::User,
@@ -4913,7 +4914,7 @@ async fn test_send_retry_finishes_tool_calls_on_error(cx: &mut TestAppContext) {
             Some(&Message::Agent(AgentMessage {
                 content: vec![AgentMessageContent::Text("Done".into())],
                 tool_results: IndexMap::default(),
-                reasoning_details: None,
+                ..Default::default()
             }))
         );
     })
@@ -4935,7 +4936,7 @@ async fn test_send_max_retries_exceeded(cx: &mut TestAppContext) {
         .unwrap();
     cx.run_until_parked();
 
-    for _ in 0..crate::thread::MAX_RETRY_ATTEMPTS + 1 {
+    for _ in 0..agent_settings::AutoRecoverSettings::default().max_consecutive_failures + 1 {
         fake.send_last_error(
             &model,
             LanguageModelCompletionError::from_http_status(
@@ -4968,22 +4969,15 @@ async fn test_send_max_retries_exceeded(cx: &mut TestAppContext) {
 
     assert_eq!(
         retry_events.len(),
-        crate::thread::MAX_RETRY_ATTEMPTS as usize
+        agent_settings::AutoRecoverSettings::default().max_consecutive_failures as usize
     );
-    for i in 0..crate::thread::MAX_RETRY_ATTEMPTS as usize {
+    for i in 0..agent_settings::AutoRecoverSettings::default().max_consecutive_failures as usize {
         assert_eq!(retry_events[i].attempt, i + 1);
     }
     assert_eq!(errors.len(), 1);
-    let error = errors[0]
-        .downcast_ref::<LanguageModelCompletionError>()
-        .unwrap();
-    assert!(matches!(
-        error,
-        LanguageModelCompletionError::ProviderRejection {
-            category: ProviderErrorCategory::Overloaded,
-            ..
-        }
-    ));
+    let error = format!("{:#}", errors[0]);
+    assert!(error.contains("Recovery stopped after 4 consecutive attempts"));
+    assert!(error.contains("API servers are overloaded"));
 }
 
 #[gpui::test]
@@ -5056,36 +5050,18 @@ async fn test_streaming_tool_completes_when_llm_stream_ends_without_final_input(
     // The retry request should contain the streaming tool's error result,
     // proving the tool terminated and its result was forwarded.
     let completion = fake.pending_completions().pop().expect("No running turn");
-    assert_eq!(
-        completion.messages[1..],
-        vec![
-            LanguageModelRequestMessage {
-                role: Role::User,
-                content: vec!["Use the streaming_echo tool".into()],
-                cache: false,
-                reasoning_details: None,
-            },
-            LanguageModelRequestMessage {
-                role: Role::Assistant,
-                content: vec![language_model::MessageContent::ToolUse(tool_use.clone())],
-                cache: false,
-                reasoning_details: None,
-            },
-            LanguageModelRequestMessage {
-                role: Role::User,
-                content: vec![language_model::MessageContent::ToolResult(
-                    LanguageModelToolResult {
-                        tool_use_id: tool_use.id.clone(),
-                        tool_name: tool_use.name,
-                        is_error: true,
-                        content: vec!["tool input was not fully received".into(),],
-                        output: Some("tool input was not fully received".into()),
-                    }
-                )],
-                cache: true,
-                reasoning_details: None,
-            },
-        ]
+    assert!(completion.messages.iter().flat_map(|message| &message.content).any(|part| {
+        matches!(part, MessageContent::Text(text) if text.contains("tool input was not fully received")
+            && text.contains("Inspect current state"))
+    }));
+    assert!(
+        !completion
+            .messages
+            .iter()
+            .flat_map(|message| &message.content)
+            .any(|part| {
+                matches!(part, MessageContent::ToolUse(call) if call.id == tool_use.id)
+            })
     );
 
     // Finish the retry round so the turn completes cleanly.
@@ -5162,31 +5138,26 @@ async fn test_streaming_tool_json_parse_error_is_forwarded_to_running_tool(
 
     let completion = fake.pending_completions().pop().expect("No running turn");
 
-    let tool_results: Vec<_> = completion
+    let content_text = completion
         .messages
         .iter()
         .flat_map(|message| &message.content)
-        .filter_map(|content| match content {
-            MessageContent::ToolResult(result)
-                if result.tool_use_id == language_model::LanguageModelToolUseId::from("tool_1") =>
-            {
-                Some(result)
+        .find_map(|part| match part {
+            MessageContent::Text(text) if text.contains("Its recorded outcome follows") => {
+                Some(text)
             }
             _ => None,
         })
-        .collect();
-
-    assert_eq!(
-        tool_results.len(),
-        1,
-        "Expected exactly 1 tool result for tool_1, got {}: {:#?}",
-        tool_results.len(),
-        tool_results
+        .expect("recorded outcome for the incomplete call");
+    assert!(
+        !completion
+            .messages
+            .iter()
+            .flat_map(|message| &message.content)
+            .any(|part| {
+                matches!(part, MessageContent::ToolUse(call) if call.id == "tool_1".into())
+            })
     );
-
-    let result = tool_results[0];
-    assert!(result.is_error);
-    let content_text = result.text_contents();
     assert!(
         content_text.contains("Saw partial text 'partial' before invalid JSON"),
         "Expected tool-enriched partial context, got: {content_text}"
@@ -7683,14 +7654,11 @@ async fn test_subagent_compaction_exhausts_transient_retries(cx: &mut TestAppCon
             cx.run_until_parked();
         }
     }
-    assert_eq!(
-        send.await.unwrap_err().to_string(),
-        concat!(
-            "Automatic context compaction failed: compaction provider error\n\n",
-            "Partial subagent output (last 3 messages, up to 4096 characters each):\n\n",
-            "partial work",
-        ),
-    );
+    let error = send.await.unwrap_err().to_string();
+    assert!(error.contains("Automatic context compaction failed"));
+    assert!(error.contains("compaction provider error"));
+    assert!(error.contains("4 consecutive attempts and 4 total attempts"));
+    assert!(error.ends_with("partial work"));
     test.assert_stopped(cx);
     test.assert_no_compaction(cx).await;
     cx.executor()
@@ -9442,36 +9410,18 @@ async fn test_streaming_tool_error_breaks_stream_loop_immediately(cx: &mut TestA
     let completions = fake.pending_completions();
     let last_completion = completions.last().unwrap();
 
-    assert_eq!(
-        last_completion.messages[1..],
-        vec![
-            LanguageModelRequestMessage {
-                role: Role::User,
-                content: vec!["Use the streaming_failing_echo tool".into()],
-                cache: false,
-                reasoning_details: None,
-            },
-            LanguageModelRequestMessage {
-                role: Role::Assistant,
-                content: vec![language_model::MessageContent::ToolUse(tool_use.clone())],
-                cache: false,
-                reasoning_details: None,
-            },
-            LanguageModelRequestMessage {
-                role: Role::User,
-                content: vec![language_model::MessageContent::ToolResult(
-                    LanguageModelToolResult {
-                        tool_use_id: tool_use.id.clone(),
-                        tool_name: tool_use.name,
-                        is_error: true,
-                        content: vec!["failed".into()],
-                        output: Some("failed".into()),
-                    }
-                )],
-                cache: true,
-                reasoning_details: None,
-            },
-        ]
+    let parts = last_completion
+        .messages
+        .iter()
+        .flat_map(|message| &message.content)
+        .collect::<Vec<_>>();
+    assert!(parts.iter().any(|part| matches!(part, MessageContent::Text(text)
+        if text.contains("streaming_failing_echo tool invocation was incomplete") && text.contains("failed")
+    )));
+    assert!(
+        !parts
+            .iter()
+            .any(|part| matches!(part, MessageContent::ToolUse(call) if call.id == tool_use.id))
     );
 }
 
@@ -9555,49 +9505,29 @@ async fn test_streaming_tool_error_waits_for_prior_tools_to_complete(cx: &mut Te
     let completions = fake.pending_completions();
     let last_completion = completions.last().unwrap();
 
-    assert_eq!(
-        last_completion.messages[1..],
-        vec![
-            LanguageModelRequestMessage {
-                role: Role::User,
-                content: vec![
-                    "Use the streaming_echo tool and the streaming_failing_echo tool".into()
-                ],
-                cache: false,
-                reasoning_details: None,
-            },
-            LanguageModelRequestMessage {
-                role: Role::Assistant,
-                content: vec![
-                    language_model::MessageContent::ToolUse(first_tool_use.clone()),
-                    language_model::MessageContent::ToolUse(second_tool_use.clone())
-                ],
-                cache: false,
-                reasoning_details: None,
-            },
-            LanguageModelRequestMessage {
-                role: Role::User,
-                content: vec![
-                    language_model::MessageContent::ToolResult(LanguageModelToolResult {
-                        tool_use_id: second_tool_use.id.clone(),
-                        tool_name: second_tool_use.name,
-                        is_error: true,
-                        content: vec!["failed".into()],
-                        output: Some("failed".into()),
-                    }),
-                    language_model::MessageContent::ToolResult(LanguageModelToolResult {
-                        tool_use_id: first_tool_use.id.clone(),
-                        tool_name: first_tool_use.name,
-                        is_error: false,
-                        content: vec!["hello world".into()],
-                        output: Some("hello world".into()),
-                    }),
-                ],
-                cache: true,
-                reasoning_details: None,
-            },
-        ]
+    let parts = last_completion
+        .messages
+        .iter()
+        .flat_map(|message| &message.content)
+        .collect::<Vec<_>>();
+    assert!(
+        parts
+            .iter()
+            .any(|part| matches!(part, MessageContent::ToolUse(call) if call == &first_tool_use))
     );
+    assert!(
+        parts
+            .iter()
+            .any(|part| matches!(part, MessageContent::ToolResult(result)
+                if result.tool_use_id == first_tool_use.id && !result.is_error
+            ))
+    );
+    assert!(parts.iter().any(|part| matches!(part, MessageContent::Text(text)
+        if text.contains("streaming_failing_echo tool invocation was incomplete") && text.contains("failed")
+    )));
+    assert!(!parts.iter().any(
+        |part| matches!(part, MessageContent::ToolUse(call) if call.id == second_tool_use.id)
+    ));
 }
 
 #[gpui::test]

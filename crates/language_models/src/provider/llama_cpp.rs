@@ -11,12 +11,12 @@ use language_model::{
     LanguageModelId, LanguageModelName, LanguageModelProvider, LanguageModelProviderId,
     LanguageModelProviderName, LanguageModelProviderState, LanguageModelRequest,
     LanguageModelToolChoice, LanguageModelToolChoiceSupport, LanguageModelToolResultContent,
-    MessageContent, ModelRateLimiters, PromptCompactionStrategy, ProviderErrorCategory,
-    ProviderSettingsView, RateLimiter, Role, SubPageProviderSettings, env_var, unavailable_error,
+    MessageContent, ModelRateLimiters, PromptCompactionStrategy, ProviderSettingsView, RateLimiter,
+    Role, SubPageProviderSettings, env_var, unavailable_error,
 };
 use llama_cpp::{
-    LLAMA_CPP_API_URL, ModelEntry, Props, get_models, get_props, stream_chat_completion,
-    stream_model_events,
+    LLAMA_CPP_API_URL, ModelEntry, PROVIDER_NAME, Props, get_models, get_props,
+    stream_chat_completion, stream_model_events,
 };
 pub use settings::LlamaCppAvailableModel as AvailableModel;
 use settings::{Settings, SettingsStore, update_settings_file};
@@ -36,7 +36,6 @@ const LLAMA_CPP_DOWNLOAD_URL: &str = "https://llama.app";
 const LLAMA_CPP_MODELS_URL: &str = "https://huggingface.co/models?library=gguf&sort=trending";
 
 const PROVIDER_ID: LanguageModelProviderId = LanguageModelProviderId::new("llama.cpp");
-const PROVIDER_NAME: LanguageModelProviderName = LanguageModelProviderName::new("llama.cpp");
 
 const API_KEY_ENV_VAR_NAME: &str = "LLAMACPP_API_KEY";
 static API_KEY_ENV_VAR: LazyLock<EnvVar> = env_var!(API_KEY_ENV_VAR_NAME);
@@ -652,7 +651,13 @@ impl LlamaCppLanguageModelProvider {
         cx: &AsyncApp,
     ) -> BoxFuture<
         'static,
-        Result<futures::stream::BoxStream<'static, Result<llama_cpp::ResponseStreamEvent>>>,
+        Result<
+            futures::stream::BoxStream<
+                'static,
+                Result<llama_cpp::ResponseStreamEvent, LanguageModelCompletionError>,
+            >,
+            LanguageModelCompletionError,
+        >,
     > {
         let http_client = self.http_client.clone();
         let (api_key, api_url, extra_headers) = self.connection(cx);
@@ -818,34 +823,11 @@ impl LanguageModelClient for LlamaCppLanguageModelProvider {
         };
         let completions = self.stream_llama_cpp_request(request, &request_limiter, cx);
         async move {
-            let mapper = ChatCompletionEventMapper::new();
-            let stream = completions.await.map_err(llama_cpp_completion_error)?;
-            Ok(mapper
-                .map_stream(
-                    stream
-                        .map(|event| event.map_err(llama_cpp_completion_error))
-                        .boxed(),
-                )
-                .boxed())
+            let mapper = ChatCompletionEventMapper::new().require_finish_reason(PROVIDER_NAME);
+            Ok(mapper.map_stream(completions.await?).boxed())
         }
         .boxed()
     }
-}
-
-fn llama_cpp_completion_error(error: anyhow::Error) -> LanguageModelCompletionError {
-    if let Some(overflow) = error.downcast_ref::<llama_cpp::ContextWindowExceeded>() {
-        return LanguageModelCompletionError::from_provider_response(
-            PROVIDER_NAME,
-            Some(http_client::StatusCode::BAD_REQUEST),
-            Some("exceed_context_size_error".into()),
-            overflow.to_string(),
-            None,
-            ProviderErrorCategory::PromptTooLarge {
-                tokens: overflow.prompt_tokens,
-            },
-        );
-    }
-    error.into()
 }
 
 fn build_llama_cpp_request(
@@ -1896,6 +1878,44 @@ mod tests {
                 &headers,
             ))?,
             None
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn stream_errors_keep_http_status_and_retry_after() -> Result<()> {
+        use http_client::{AsyncBody, Response, StatusCode};
+        let client = FakeHttpClient::create(|_request| async {
+            Ok(Response::builder()
+                .status(StatusCode::SERVICE_UNAVAILABLE)
+                .header("Retry-After", "7")
+                .body(AsyncBody::from("service unavailable"))?)
+        });
+        let request = build_llama_cpp_request(
+            "test-model",
+            false,
+            LiveCapabilities {
+                max_tokens: 8192,
+                supports_tools: false,
+                supports_thinking: false,
+            },
+            LanguageModelRequest::default(),
+        )?;
+        let error = match futures::executor::block_on(stream_chat_completion(
+            client.as_ref(),
+            "http://localhost:8080",
+            None,
+            request,
+            &CustomHeaders::default(),
+        )) {
+            Ok(_) => anyhow::bail!("expected an HTTP failure"),
+            Err(error) => error,
+        };
+        assert!(
+            matches!(error, LanguageModelCompletionError::ProviderRejection {
+            status: Some(StatusCode::SERVICE_UNAVAILABLE),
+            retry_after: Some(delay), ..
+        } if delay == Duration::from_secs(7))
         );
         Ok(())
     }

@@ -618,6 +618,7 @@ mod tests {
                 threshold: agent_settings::AutoCompactThreshold::DEFAULT,
                 ..Default::default()
             },
+            auto_recover: Default::default(),
             enable_feedback: false,
             expand_edit_card: true,
             expand_terminal_card: true,

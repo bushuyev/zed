@@ -1333,6 +1333,21 @@
       "recover_on_context_exhaustion": true,
       "max_recovery_attempts": 3,
     },
+    // Continue the current agent turn after a recoverable model or provider failure.
+    "auto_recover": {
+      "enabled": true,
+      "max_consecutive_failures": 4,
+      "max_total_attempts": 100,
+      "recover_tool_calls": true,
+      "recover_generation_exhaustion": true,
+      "recover_stream_errors": true,
+      "recover_provider_errors": true,
+      "allow_disable_thinking": false,
+      "initial_backoff_ms": 5000,
+      "max_backoff_ms": 30000,
+      "stream_idle_timeout_ms": 300000,
+      "notify_on_recovery": true,
+    },
     // When enabled, show voting thumbs for feedback on agent edits.
     "enable_feedback": true,
     "default_profile": "write",

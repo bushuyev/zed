@@ -9,8 +9,8 @@
 
 use crate::util::{fix_streamed_json, parse_tool_arguments};
 use crate::{
-    LanguageModelCompletionError, LanguageModelCompletionEvent, LanguageModelToolUse,
-    LanguageModelToolUseInput, StopReason, TokenUsage,
+    LanguageModelCompletionError, LanguageModelCompletionEvent, LanguageModelProviderName,
+    LanguageModelToolUse, LanguageModelToolUseInput, StopReason, TokenUsage,
 };
 use collections::HashMap;
 use futures::{Stream, StreamExt};
@@ -58,9 +58,9 @@ where
             }
             _ => {
                 if value.get("choices").is_none() && value.get("usage").is_none() {
-                    return Err(serde::de::Error::custom(format!(
-                        "unrecognized chat completion stream chunk: {value}"
-                    )));
+                    return Err(serde::de::Error::custom(
+                        "unrecognized chat completion stream chunk",
+                    ));
                 }
                 let event =
                     ResponseStreamEvent::deserialize(&value).map_err(serde::de::Error::custom)?;
@@ -480,6 +480,8 @@ pub struct ChatCompletionEventMapper {
     refused: bool,
     tool_call_accumulation_failed: bool,
     reasoning_details: ReasoningDetailsAccumulator,
+    provider_expecting_finish: Option<LanguageModelProviderName>,
+    saw_finish: bool,
 }
 
 impl ChatCompletionEventMapper {
@@ -489,7 +491,14 @@ impl ChatCompletionEventMapper {
             refused: false,
             tool_call_accumulation_failed: false,
             reasoning_details: ReasoningDetailsAccumulator::default(),
+            provider_expecting_finish: None,
+            saw_finish: false,
         }
+    }
+
+    pub fn require_finish_reason(mut self, provider: LanguageModelProviderName) -> Self {
+        self.provider_expecting_finish = Some(provider);
+        self
     }
 
     pub fn map_stream<E>(
@@ -499,12 +508,28 @@ impl ChatCompletionEventMapper {
     where
         E: Into<LanguageModelCompletionError>,
     {
-        events.flat_map(move |event| {
-            futures::stream::iter(match event {
-                Ok(event) => self.map_event(event),
-                Err(error) => vec![Err(error.into())],
+        let mut failed = false;
+        events
+            .map(Some)
+            .chain(futures::stream::iter([None]))
+            .flat_map(move |event| {
+                futures::stream::iter(match event {
+                    Some(Ok(event)) => self.map_event(event),
+                    Some(Err(error)) => {
+                        failed = true;
+                        vec![Err(error.into())]
+                    }
+                    None if !self.saw_finish && !failed => self
+                        .provider_expecting_finish
+                        .take()
+                        .map(|provider| {
+                            Err(LanguageModelCompletionError::StreamEndedUnexpectedly { provider })
+                        })
+                        .into_iter()
+                        .collect(),
+                    None => Vec::new(),
+                })
             })
-        })
     }
 
     pub fn map_event(
@@ -516,6 +541,9 @@ impl ChatCompletionEventMapper {
             events.push(Ok(LanguageModelCompletionEvent::UsageUpdate(token_usage)));
         }
 
+        if self.saw_finish && self.provider_expecting_finish.is_some() {
+            return events;
+        }
         let Some(choice) = event.choices.first() else {
             return events;
         };
@@ -575,7 +603,12 @@ impl ChatCompletionEventMapper {
                         Err(error) => {
                             self.tool_call_accumulation_failed = true;
                             self.tool_calls = ToolCallAccumulator::default();
-                            events.push(Err(anyhow::Error::new(error).into()));
+                            if self.provider_expecting_finish.is_some() {
+                                log::debug!("{error}");
+                                events.push(Ok(LanguageModelCompletionEvent::MalformedToolCall));
+                            } else {
+                                events.push(Err(anyhow::Error::new(error).into()));
+                            }
                             break;
                         }
                     };
@@ -616,6 +649,7 @@ impl ChatCompletionEventMapper {
             }
         }
 
+        self.saw_finish |= choice.finish_reason.is_some();
         match choice.finish_reason.as_deref() {
             Some(reason) if reason == "content_filter" || self.refused => {
                 events.push(Ok(LanguageModelCompletionEvent::Stop(StopReason::Refusal(
@@ -632,9 +666,15 @@ impl ChatCompletionEventMapper {
                 ))));
             }
             Some("stop") => {
+                if self.provider_expecting_finish.is_some() && !self.tool_calls.calls.is_empty() {
+                    events.push(Ok(LanguageModelCompletionEvent::MalformedToolCall));
+                }
                 events.push(Ok(LanguageModelCompletionEvent::Stop(StopReason::EndTurn)));
             }
             Some("tool_calls") => {
+                if self.provider_expecting_finish.is_some() && self.tool_calls.calls.is_empty() {
+                    events.push(Ok(LanguageModelCompletionEvent::MalformedToolCall));
+                }
                 if !self.tool_call_accumulation_failed {
                     events.extend(self.tool_calls.drain().map(
                         |tool_call| match parse_tool_arguments(&tool_call.arguments) {
@@ -661,13 +701,23 @@ impl ChatCompletionEventMapper {
                 events.push(Ok(LanguageModelCompletionEvent::Stop(StopReason::ToolUse)));
             }
             Some("length") => {
+                if self.provider_expecting_finish.is_some() && !self.tool_calls.calls.is_empty() {
+                    events.push(Ok(LanguageModelCompletionEvent::MalformedToolCall));
+                }
                 events.push(Ok(LanguageModelCompletionEvent::Stop(
                     StopReason::MaxTokens,
                 )));
             }
             Some(stop_reason) => {
-                log::error!("Unexpected chat completion stop_reason: {stop_reason:?}",);
-                events.push(Ok(LanguageModelCompletionEvent::Stop(StopReason::EndTurn)));
+                if let Some(provider) = self.provider_expecting_finish.clone() {
+                    log::debug!("Unrecognized finish reason from {provider}");
+                    events.push(Err(LanguageModelCompletionError::StreamEndedUnexpectedly {
+                        provider,
+                    }));
+                } else {
+                    log::debug!("Unrecognized chat completion finish reason {stop_reason:?}");
+                    events.push(Ok(LanguageModelCompletionEvent::Stop(StopReason::EndTurn)));
+                }
             }
             None => {}
         }
@@ -694,6 +744,67 @@ mod tests {
     use crate::LanguageModelToolUse;
     use pretty_assertions::assert_eq;
     use serde_json::json;
+
+    #[test]
+    fn checked_stream_preserves_late_usage_and_reports_missing_or_unknown_finish()
+    -> anyhow::Result<()> {
+        use LanguageModelCompletionEvent::*;
+        let provider = LanguageModelProviderName::new("local");
+        let map = |chunks: Vec<Value>| -> anyhow::Result<Vec<_>> {
+            let chunks = chunks
+                .into_iter()
+                .map(serde_json::from_value)
+                .collect::<Result<Vec<ResponseStreamEvent>, _>>()?;
+            Ok(futures::executor::block_on(
+                ChatCompletionEventMapper::new()
+                    .require_finish_reason(provider.clone())
+                    .map_stream(
+                        futures::stream::iter(
+                            chunks
+                                .into_iter()
+                                .map(Ok::<_, LanguageModelCompletionError>),
+                        )
+                        .boxed(),
+                    )
+                    .collect(),
+            ))
+        };
+        let text = json!({"choices":[{"delta":{"content":"partial"}}]});
+        for chunks in [
+            vec![text.clone()],
+            vec![
+                text.clone(),
+                json!({"choices":[{"finish_reason":"unexpected"}]}),
+            ],
+        ] {
+            let events = map(chunks)?;
+            assert!(
+                matches!(events.as_slice(), [Ok(Text(text)), Err(LanguageModelCompletionError::StreamEndedUnexpectedly { .. })] if text == "partial")
+            );
+        }
+        let events = map(vec![
+            text,
+            json!({"choices":[{"finish_reason":"length"}]}),
+            json!({"usage":{"prompt_tokens":94_427,"completion_tokens":3_874}}),
+            json!({"choices":[{"delta":{"content":"unexpected after stop"}}]}),
+        ])?;
+        assert!(
+            matches!(events.as_slice(), [Ok(Text(_)), Ok(Stop(StopReason::MaxTokens)), Ok(UsageUpdate(usage))] if usage.output_tokens == 3_874)
+        );
+        let events = map(vec![
+            json!({"choices":[{"finish_reason":"content_filter"}]}),
+        ])?;
+        assert!(matches!(
+            events.as_slice(),
+            [Ok(Stop(StopReason::Refusal(_)))]
+        ));
+        let events = map(vec![json!({"choices":[{"finish_reason":"tool_calls"}]})])?;
+        assert!(matches!(
+            events.as_slice(),
+            [Ok(MalformedToolCall), Ok(Stop(StopReason::ToolUse))]
+        ));
+        Ok(())
+    }
 
     #[test]
     fn maps_mistral_mixed_content_stream() -> anyhow::Result<()> {
