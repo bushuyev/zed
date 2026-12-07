@@ -3895,6 +3895,7 @@ mod tests {
         let mut empty = user_message("");
         empty.content = vec![MessageContent::ToolResult(
             language_model::LanguageModelToolResult {
+                reduction_kind: None,
                 tool_use_id: "call".into(),
                 tool_name: "tool".into(),
                 is_error: false,
@@ -3938,6 +3939,7 @@ mod tests {
                 .contains("`vendor.manual` sets max_output_tokens to 0")
         );
         let tool_result = MessageContent::ToolResult(language_model::LanguageModelToolResult {
+            reduction_kind: None,
             tool_use_id: "call".into(),
             tool_name: "tool".into(),
             is_error: false,
@@ -5607,6 +5609,7 @@ mod tests {
                     },
                 ));
                 MessageContent::ToolResult(language_model::LanguageModelToolResult {
+                    reduction_kind: None,
                     tool_use_id: format!("tool-{index}").into(),
                     tool_name: "view_image".into(),
                     is_error: false,

@@ -73,6 +73,18 @@ pub struct LanguageModelToolResult {
     pub content: Vec<LanguageModelToolResultContent>,
     /// The raw tool output, if available, often for debugging or extra state for replay
     pub output: Option<serde_json::Value>,
+    /// Set by built-in tools with a known historical output format.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reduction_kind: Option<ToolResultReductionKind>,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, Eq, PartialEq, Hash)]
+#[serde(rename_all = "snake_case")]
+pub enum ToolResultReductionKind {
+    FileRead,
+    Directory,
+    Search,
+    Terminal,
 }
 
 impl LanguageModelToolResult {
@@ -766,6 +778,7 @@ mod tests {
     #[test]
     fn test_string_contents_includes_all_tool_result_text_parts() {
         let tool_result = LanguageModelToolResult {
+            reduction_kind: None,
             tool_use_id: LanguageModelToolUseId::from("id".to_string()),
             tool_name: Arc::from("tool"),
             is_error: false,

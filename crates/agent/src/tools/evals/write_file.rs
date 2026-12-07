@@ -433,6 +433,7 @@ fn tool_result(
     result: impl Into<Arc<str>>,
 ) -> MessageContent {
     MessageContent::ToolResult(LanguageModelToolResult {
+        reduction_kind: None,
         tool_use_id: LanguageModelToolUseId::from(id.into()),
         tool_name: name.into(),
         is_error: false,

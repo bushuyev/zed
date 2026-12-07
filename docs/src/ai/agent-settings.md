@@ -92,20 +92,20 @@ Temporary provider failures and interrupted streams use cancellable backoff. Zed
 
 All options are under `agent.auto_recover`.
 
-| Setting | Default | Effect |
-| --- | --- | --- |
-| `enabled` | `true` | Automatically retry recoverable failures, including context exhaustion if enabled in `auto_compact`. |
-| `max_consecutive_failures` | `4` | Maximum recovery attempts without a successful tool result. |
-| `max_total_attempts` | `100` | Maximum automatic recovery attempts in one turn, even when tools succeed between failures. |
-| `recover_tool_calls` | `true` | Request a corrected invocation for malformed, incomplete, duplicate, or unknown tool calls. |
-| `recover_generation_exhaustion` | `true` | Continue after a generation limit. |
-| `recover_stream_errors` | `true` | Retry interrupted or invalid streams. |
-| `recover_provider_errors` | `true` | Retry temporary HTTP and connection failures. |
-| `allow_disable_thinking` | `false` | Allow a request-local thinking override after repeated malformed responses or generation limits when the model supports it. |
-| `initial_backoff_ms` | `5000` | Initial retry delay before jitter for provider and stream failures. |
-| `max_backoff_ms` | `30000` | Maximum retry delay, including jitter and provider-requested waits. |
-| `stream_idle_timeout_ms` | `300000` | Time to wait for a request or stream without model events. Set `0` to disable the idle timeout. |
-| `notify_on_recovery` | `true` | Show recovery progress in the agent panel. |
+| Setting                         | Default  | Effect                                                                                                                      |
+| ------------------------------- | -------- | --------------------------------------------------------------------------------------------------------------------------- |
+| `enabled`                       | `true`   | Automatically retry recoverable failures, including context exhaustion if enabled in `auto_compact`.                        |
+| `max_consecutive_failures`      | `4`      | Maximum recovery attempts without a successful tool result.                                                                 |
+| `max_total_attempts`            | `100`    | Maximum automatic recovery attempts in one turn, even when tools succeed between failures.                                  |
+| `recover_tool_calls`            | `true`   | Request a corrected invocation for malformed, incomplete, duplicate, or unknown tool calls.                                 |
+| `recover_generation_exhaustion` | `true`   | Continue after a generation limit.                                                                                          |
+| `recover_stream_errors`         | `true`   | Retry interrupted or invalid streams.                                                                                       |
+| `recover_provider_errors`       | `true`   | Retry temporary HTTP and connection failures.                                                                               |
+| `allow_disable_thinking`        | `false`  | Allow a request-local thinking override after repeated malformed responses or generation limits when the model supports it. |
+| `initial_backoff_ms`            | `5000`   | Initial retry delay before jitter for provider and stream failures.                                                         |
+| `max_backoff_ms`                | `30000`  | Maximum retry delay, including jitter and provider-requested waits.                                                         |
+| `stream_idle_timeout_ms`        | `300000` | Time to wait for a request or stream without model events. Set `0` to disable the idle timeout.                             |
+| `notify_on_recovery`            | `true`   | Show recovery progress in the agent panel.                                                                                  |
 
 For a local model running unattended, you can increase the attempt limits and shorten the initial delay while keeping thinking at its normal setting.
 
@@ -136,28 +136,28 @@ The native llama.cpp provider counts the pending request before inference, inclu
 
 Zed uses a soft input budget to trigger proactive compaction and a hard input budget to reserve generation headroom and a safety margin. Before saving a managed summary, it counts the proposed next request and checks that the handoff makes meaningful room while keeping the latest user request verbatim. The original conversation remains in the transcript.
 
-A length stop can mean the summary reached its output allowance while the context still has room. Zed retries with a shorter handoff target and can increase the output allowance within the configured maximum and verified context. It can split the input at complete message boundaries, retain productive drafts through transient errors, and use bounded excerpts of large historical tool results. Empty summaries, tool calls, and strongly repetitive output are rejected. Refusals end compaction with an error.
+A length stop can mean the summary reached its output allowance while the context still has room. Zed retries with more concise instructions and can increase the allowance within the configured maximum and verified context. It accepts completed handoffs above the preferred length when the resulting request fits and makes meaningful room. It can split the input at complete message boundaries and retain productive drafts through transient errors. Empty summaries, tool calls, and strongly repetitive output are rejected. Refusals end compaction with an error.
 
-If proactive compaction fails, Zed can briefly keep working above the soft limit. It first counts the capped continuation exactly and verifies that the request and its output allowance fit within the hard budget. The cooldown allows up to two bounded requests and ends sooner if the prompt grows materially or exceeds the hard budget. Confirmed context overflow requires a successful reduction before continuing. Compaction and context recovery preserve completed tool results.
+If proactive compaction fails or reaches its attempt limit, Zed can keep working above the soft limit. It counts the capped continuation exactly and verifies that the request fits within the hard budget. The cooldown allows up to two bounded requests and ends sooner if the prompt grows materially or exceeds the hard budget. Confirmed context overflow requires a successful reduction before continuing. Compaction and context recovery preserve completed tool results.
 
 These options are under `agent.auto_compact`:
 
-| Setting | Default | Effect |
-| --- | --- | --- |
-| `preflight_token_count` | `null` | Enables preflight automatically for native llama.cpp. Set `true` to opt another provider in or `false` to use the historical-usage trigger. |
-| `generation_headroom` | `null` | Reserves one third of the window, up to 32,768 tokens, when omitted. This does not limit actual generation. |
-| `safety_margin` | `null` | Reserves up to 512 extra tokens, scaled for small contexts. |
-| `max_compaction_attempts` | `4` | Limits consecutive compaction operations, including failed operations. A managed operation may start up to 12 summary requests, with at most 24 across operations before regular inference resumes. |
-| `incremental_compaction` | `true` | Allows smaller summary requests and bounded excerpts from oversized historical tool results. The full results stay in the transcript. |
-| `compaction_target_summary_tokens` | `null` | Targets up to 4,096 tokens per handoff, scaled to the history and model. Retries can request shorter handoffs. |
-| `compaction_max_output_tokens` | `null` | Sets the maximum **generation** allowance, including reasoning tokens. When omitted, this is a quarter of the compaction model’s window, up to 8,192 tokens. |
-| `disable_compaction_thinking` | `true` | Turns reasoning off for preflight-managed compaction while leaving the thread's setting in effect for normal inference. |
-| `recover_on_context_exhaustion` | `true` | Compacts and resumes when the provider rejects the prompt for size or a length stop reaches the context boundary. |
-| `max_recovery_attempts` | `3` | Limits consecutive recoveries. Set `0` to allow zero recovery attempts. |
+| Setting                            | Default | Effect                                                                                                                                                                                              |
+| ---------------------------------- | ------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `preflight_token_count`            | `null`  | Enables preflight automatically for native llama.cpp. Set `true` to opt another provider in or `false` to use the historical-usage trigger.                                                         |
+| `generation_headroom`              | `null`  | Reserves one third of the window, up to 32,768 tokens, when omitted. This does not limit actual generation.                                                                                         |
+| `safety_margin`                    | `null`  | Reserves up to 512 extra tokens, scaled for small contexts.                                                                                                                                         |
+| `max_compaction_attempts`          | `4`     | Limits consecutive compaction operations, including failed operations. A managed operation may start up to 12 summary requests, with at most 24 across operations before regular inference resumes. |
+| `incremental_compaction`           | `true`  | Allows smaller summary requests and bounded excerpts from oversized historical tool results. The full results stay in the transcript.                                                               |
+| `compaction_target_summary_tokens` | `null`  | Targets up to 4,096 tokens per handoff, scaled to the history and model. Retries can request shorter handoffs.                                                                                      |
+| `compaction_max_output_tokens`     | `null`  | Sets the maximum **generation** allowance, including reasoning tokens. When omitted, this is a quarter of the compaction model’s window, up to 8,192 tokens.                                        |
+| `disable_compaction_thinking`      | `true`  | Turns reasoning off for preflight-managed compaction while leaving the thread's setting in effect for normal inference.                                                                             |
+| `recover_on_context_exhaustion`    | `true`  | Compacts and resumes when the provider rejects the prompt for size or a length stop reaches the context boundary.                                                                                   |
+| `max_recovery_attempts`            | `3`     | Limits consecutive recoveries. Set `0` to allow zero recovery attempts.                                                                                                                             |
 
-Disabling automatic compaction also disables compact-and-resume. With preflight enabled, Zed reports oversized prompts before sending them. Manual `/compact` is still available.
+Disabling automatic compaction leaves manual `/compact` available. With preflight enabled, Zed checks oversized prompts before sending them. Deterministic reduction is separately configurable.
 
-For a 98,304-token llama.cpp slot, this configuration keeps normal Qwen reasoning at `xhigh` and uses the same server and model without reasoning for summaries:
+For a 98,304-token llama.cpp slot, this configuration starts deterministic reduction at 49,152 input tokens and aims for 34,406. Semantic compaction starts at 63,898 tokens, and the hard input budget is 80,896 tokens. Replace the model name with your server's advertised alias.
 
 ```json [settings]
 {
@@ -171,25 +171,56 @@ For a 98,304-token llama.cpp slot, this configuration keeps normal Qwen reasonin
   "agent": {
     "default_model": {
       "provider": "llama.cpp",
-      "model": "qwen3.8-27b",
+      "model": "qwen4-35b-a3b",
       "enable_thinking": true,
       "effort": "xhigh"
     },
     "compaction_model": {
       "provider": "llama.cpp",
-      "model": "qwen3.8-27b"
+      "model": "qwen4-35b-a3b"
     },
     "auto_compact": {
       "enabled": true,
       "threshold": "65%",
-      "generation_headroom": 32768,
-      "safety_margin": 512,
+      "generation_headroom": 16384,
+      "safety_margin": 1024,
       "compaction_target_summary_tokens": 4096,
       "compaction_max_output_tokens": 24576
+    },
+    "context_management": {
+      "enabled": true,
+      "reduction_threshold": "50%",
+      "reduction_target": "35%",
+      "protect_recent_messages": 12,
+      "reduce_historical_reasoning": true,
+      "emergency_reduction": true,
+      "log_statistics": true
     }
   }
 }
 ```
+
+### Deterministic context reduction {#deterministic-context-reduction}
+
+In the Settings Editor, search for `context_management` to opt in. Zed enables preflight counting for compatible models unless you explicitly disable `agent.auto_compact.preflight_token_count`. Provider-native compaction and models that require an intact request prefix keep their existing behavior.
+
+Zed first omits eligible older unsigned reasoning when the provider supports omission. It can then replace large, completed file reads with a reference to the original invocation and shorten directory listings and search results. Terminal excerpts preserve the beginning and end, including any execution status printed by Zed. The tool calls, their IDs and arguments, and the full transcript remain available. Previously shortened tool results stay short while the thread is open. Reopening a thread builds a fresh view from its transcript. Results from older Zed builds without built-in-tool metadata, external tools, file edits, images, and ambiguous output formats retain their full contents.
+
+The target is best effort. Zed requests a summary only when the pending request still crosses the semantic compaction threshold or needs recovery after context overflow. If a recoverable summary failure leaves the request above the hard budget, emergency reduction can shorten more historical results while retaining at least two recent conversation messages, their complete tool groups, and the latest assistant exchange. User instructions remain intact in all deterministic stages. Continued execution after failed compaction requires an exact count that leaves safe room for generation.
+
+With deterministic reduction enabled, Zed caps each completion at the available context space, including reasoning tokens, and respects the model's independent output limit. The `xhigh` reasoning setting still applies to ordinary inference. The generation allowance shrinks or grows with the counted input. Providers without exact counts use estimates with an additional reserve.
+
+| Setting under `agent.context_management` | Default | Effect                                                                                                      |
+| ---------------------------------------- | ------- | ----------------------------------------------------------------------------------------------------------- |
+| `enabled`                                | `false` | Enable deterministic reduction and context-aware generation bounds.                                         |
+| `reduction_threshold`                    | `"50%"` | Start reducing above this percentage, or at the semantic threshold if lower.                                |
+| `reduction_target`                       | `"35%"` | Aim for this percentage. It must be lower than the reduction threshold.                                     |
+| `protect_recent_messages`                | `12`    | Protect recent conversation messages and their associated tool results.                                     |
+| `reduce_historical_reasoning`            | `true`  | Allow eligible historical reasoning omission on native llama.cpp. Signed and opaque reasoning stays intact. |
+| `emergency_reduction`                    | `true`  | Allow shorter excerpts and a smaller recent history window during recovery.                                 |
+| `log_statistics`                         | `true`  | Log aggregate counts, timing, and cache usage under `agent_context`.                                        |
+
+Use the `agent_context` and `agent_compaction` log targets together when evaluating a long session. Compare `input_before`, `input_after`, the count source, `count_requests`, `count_ms`, and `cached_input`. A reasoning reduction can save serialized bytes with zero token savings when the server's chat template already omits that history. Watch `total_avoided` and summary request starts alongside cache hits to see whether earlier reduction saves inference work.
 
 ## Compaction Model {#compaction-model}
 

@@ -108,6 +108,7 @@ pub(super) struct SummaryPolicy {
     pub target: u64,
     pub allowance: u64,
     cap: u64,
+    preferred_target: u64,
     correction: Option<CompactionFailureKind>,
 }
 
@@ -128,12 +129,25 @@ impl SummaryPolicy {
             target,
             allowance: cap.min(target.saturating_mul(4)),
             cap,
+            preferred_target: target,
             correction: None,
         }
     }
 
-    pub fn shorten(&mut self, kind: CompactionFailureKind, available_output: u64) -> bool {
-        let target = self.target.div_ceil(2).max(self.target.min(128));
+    pub fn adapt(&mut self, kind: CompactionFailureKind, available_output: u64) -> bool {
+        let target = if matches!(
+            kind,
+            CompactionFailureKind::GenerationLimit
+                | CompactionFailureKind::OversizedSummary
+                | CompactionFailureKind::NonProductiveSummary
+                | CompactionFailureKind::ReplacementTooLarge
+        ) {
+            self.preferred_target
+                .div_ceil(2)
+                .max(self.preferred_target.min(128))
+        } else {
+            self.target
+        };
         let allowance = if kind == CompactionFailureKind::GenerationLimit {
             self.allowance
                 .saturating_add(self.allowance / 2)
@@ -199,19 +213,12 @@ impl SummaryPolicy {
         }
     }
 
-    pub fn max_summary_bytes(self, final_chunk: bool) -> usize {
-        let target = if final_chunk {
-            self.target
-        } else {
-            self.target.div_ceil(2)
-        };
-        // A byte ceiling also works when the provider only reports combined
-        // text and reasoning tokens. Allow room for Unicode and tokenization differences.
-        target
-            .saturating_mul(8)
-            .max(1024)
-            .try_into()
-            .unwrap_or(usize::MAX)
+    pub fn runaway_bytes(self) -> usize {
+        // The preferred length guides the model. A completed handoff can be
+        // larger and still fit, so actual token validation determines usability.
+        self.allowance
+            .saturating_mul(32)
+            .clamp(64 * 1024, 4 * 1024 * 1024) as usize
     }
 }
 
@@ -248,10 +255,28 @@ mod tests {
             SummaryPolicy::new(AutoCompactSettings::default(), 24_576, 98_304, Some(65_519));
         assert_eq!(policy.target, 4096);
         assert_eq!(policy.allowance, 16_384);
-        assert!(policy.shorten(CompactionFailureKind::GenerationLimit, 19_000));
+        assert!(policy.adapt(CompactionFailureKind::GenerationLimit, 19_000));
         assert_eq!(policy.target, 2048);
         assert_eq!(policy.allowance, 19_000);
-        assert!(policy.max_summary_bytes(false) < policy.max_summary_bytes(true));
+        let ceiling = policy.runaway_bytes();
+        assert!(ceiling > 48_000);
+        assert!(!policy.adapt(CompactionFailureKind::GenerationLimit, 19_000));
+        assert_eq!(policy.target, 2048);
+        assert_eq!(policy.runaway_bytes(), ceiling);
+    }
+
+    #[test]
+    fn only_a_length_or_productivity_failure_shortens_a_handoff() {
+        let mut policy =
+            SummaryPolicy::new(AutoCompactSettings::default(), 16_384, 98_304, Some(72_286));
+        assert!(policy.adapt(CompactionFailureKind::EmptySummary, 32_000));
+        assert_eq!(policy.target, 4096);
+        assert!(policy.adapt(CompactionFailureKind::GenerationLimit, 32_000));
+        assert_eq!(policy.target, 2048);
+        assert!(policy.adapt(CompactionFailureKind::RepetitiveOutput, 32_000));
+        assert_eq!(policy.target, 2048);
+        assert!(policy.adapt(CompactionFailureKind::GenerationLimit, 32_000));
+        assert_eq!(policy.target, 2048);
     }
 
     #[test]

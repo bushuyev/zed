@@ -697,6 +697,7 @@ mod tests {
             messages: vec![LanguageModelRequestMessage {
                 role: Role::User,
                 content: vec![MessageContent::ToolResult(LanguageModelToolResult {
+                    reduction_kind: None,
                     tool_use_id: "call-1".into(),
                     tool_name: "read_file".into(),
                     is_error: false,

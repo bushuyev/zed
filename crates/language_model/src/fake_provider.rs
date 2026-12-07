@@ -94,6 +94,10 @@ impl LanguageModelProvider for FakeLanguageModelProvider {
 }
 
 impl LanguageModelClient for FakeLanguageModelProvider {
+    fn allows_historical_reasoning_omission(&self) -> bool {
+        true
+    }
+
     fn stream_completion(
         &self,
         model: &LanguageModel,

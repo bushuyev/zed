@@ -219,7 +219,7 @@ pub struct AutoCompactSettingsContent {
     pub generation_headroom: Option<u64>,
     /// Extra context reserved for template overhead and differences in token accounting.
     pub safety_margin: Option<u64>,
-    /// Maximum summary passes before giving up on a single pending request.
+    /// Maximum summary passes before falling back to other recovery strategies.
     pub max_compaction_attempts: Option<u64>,
     /// Allow a sequence of smaller summary requests when the full history will not fit.
     pub incremental_compaction: Option<bool>,
@@ -233,6 +233,31 @@ pub struct AutoCompactSettingsContent {
     pub recover_on_context_exhaustion: Option<bool>,
     /// Maximum consecutive recoveries without a successful tool round.
     pub max_recovery_attempts: Option<u64>,
+}
+
+#[with_fallible_options]
+#[derive(Clone, PartialEq, Serialize, Deserialize, JsonSchema, MergeFrom, Debug, Default)]
+pub struct ContextManagementSettingsContent {
+    /// Reduce eligible historical context before requesting a model-generated summary.
+    /// Default: false
+    pub enabled: Option<bool>,
+    /// Context percentage at which historical reduction begins. Default: "50%"
+    pub reduction_threshold: Option<String>,
+    /// Preferred context percentage after reduction. Must be below the threshold.
+    /// Default: "35%"
+    pub reduction_target: Option<String>,
+    /// Recent conversation messages to retain, including their complete tool groups.
+    /// Default: 12
+    pub protect_recent_messages: Option<usize>,
+    /// Omit eligible unsigned historical reasoning for compatible providers.
+    /// Default: true
+    pub reduce_historical_reasoning: Option<bool>,
+    /// Allow a smaller recent history window and stronger excerpts if compaction fails.
+    /// Default: true
+    pub emergency_reduction: Option<bool>,
+    /// Log aggregate sizes and timings for context reductions, without message contents.
+    /// Default: true
+    pub log_statistics: Option<bool>,
 }
 
 #[with_fallible_options]
@@ -399,6 +424,8 @@ pub struct AgentSettingsContent {
     /// earlier messages to free up room in the model's context window once the
     /// context grows too large.
     pub auto_compact: Option<AutoCompactSettingsContent>,
+    /// Deterministic reduction of historical reasoning and selected tool results.
+    pub context_management: Option<ContextManagementSettingsContent>,
     /// Automatic retries and continuation for the built-in agent.
     pub auto_recover: Option<AutoRecoverSettingsContent>,
     /// Whether to show thumb buttons for feedback in the agent panel.

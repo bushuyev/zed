@@ -786,6 +786,7 @@ async fn test_prompt_caching(cx: &mut TestAppContext) {
 
     let completion = fake.pending_completions().pop().unwrap();
     let tool_result = LanguageModelToolResult {
+        reduction_kind: None,
         tool_use_id: "tool_1".into(),
         tool_name: EchoTool::NAME.into(),
         is_error: false,
@@ -1035,6 +1036,7 @@ async fn test_tool_authorization(cx: &mut TestAppContext) {
         message.content,
         vec![
             language_model::MessageContent::ToolResult(LanguageModelToolResult {
+                reduction_kind: None,
                 tool_use_id: "tool_id_1".into(),
                 tool_name: ToolRequiringPermission::NAME.into(),
                 is_error: false,
@@ -1042,6 +1044,7 @@ async fn test_tool_authorization(cx: &mut TestAppContext) {
                 output: Some("Allowed".into())
             }),
             language_model::MessageContent::ToolResult(LanguageModelToolResult {
+                reduction_kind: None,
                 tool_use_id: "tool_id_2".into(),
                 tool_name: ToolRequiringPermission::NAME.into(),
                 is_error: true,
@@ -1049,6 +1052,7 @@ async fn test_tool_authorization(cx: &mut TestAppContext) {
                 output: Some("Permission to run tool denied by user".into())
             }),
             language_model::MessageContent::ToolResult(LanguageModelToolResult {
+                reduction_kind: None,
                 tool_use_id: "tool_id_interrupted".into(),
                 tool_name: ToolRequiringPermission::NAME.into(),
                 is_error: true,
@@ -1089,6 +1093,7 @@ async fn test_tool_authorization(cx: &mut TestAppContext) {
         message.content,
         vec![language_model::MessageContent::ToolResult(
             LanguageModelToolResult {
+                reduction_kind: None,
                 tool_use_id: "tool_id_3".into(),
                 tool_name: ToolRequiringPermission::NAME.into(),
                 is_error: false,
@@ -1118,6 +1123,7 @@ async fn test_tool_authorization(cx: &mut TestAppContext) {
         message.content,
         vec![language_model::MessageContent::ToolResult(
             LanguageModelToolResult {
+                reduction_kind: None,
                 tool_use_id: "tool_id_4".into(),
                 tool_name: ToolRequiringPermission::NAME.into(),
                 is_error: false,
@@ -1954,6 +1960,7 @@ async fn test_mcp_tools(cx: &mut TestAppContext) {
         completion.messages.last().unwrap().content,
         vec![
             MessageContent::ToolResult(LanguageModelToolResult {
+                reduction_kind: None,
                 tool_use_id: "tool_3".into(),
                 tool_name: "echo".into(),
                 is_error: false,
@@ -1961,6 +1968,7 @@ async fn test_mcp_tools(cx: &mut TestAppContext) {
                 output: Some("native".into()),
             },),
             MessageContent::ToolResult(LanguageModelToolResult {
+                reduction_kind: None,
                 tool_use_id: "tool_2".into(),
                 tool_name: "test_server_echo".into(),
                 is_error: false,
@@ -4487,6 +4495,7 @@ async fn test_building_request_with_pending_tools(cx: &mut TestAppContext) {
             LanguageModelRequestMessage {
                 role: Role::User,
                 content: vec![MessageContent::ToolResult(LanguageModelToolResult {
+                    reduction_kind: None,
                     tool_use_id: echo_tool_use.id.clone(),
                     tool_name: echo_tool_use.name,
                     is_error: false,
@@ -4891,6 +4900,7 @@ async fn test_send_retry_finishes_tool_calls_on_error(cx: &mut TestAppContext) {
                 role: Role::User,
                 content: vec![language_model::MessageContent::ToolResult(
                     LanguageModelToolResult {
+                        reduction_kind: None,
                         tool_use_id: tool_use_1.id.clone(),
                         tool_name: tool_use_1.name.clone(),
                         is_error: false,

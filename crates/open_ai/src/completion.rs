@@ -1920,6 +1920,7 @@ mod tests {
             thought_signature: None,
         };
         let tool_result = LanguageModelToolResult {
+            reduction_kind: None,
             tool_use_id: tool_call_id,
             tool_name: Arc::from("get_weather"),
             is_error: false,
@@ -2136,6 +2137,7 @@ mod tests {
             thought_signature: None,
         };
         let tool_result = LanguageModelToolResult {
+            reduction_kind: None,
             tool_use_id: tool_call_id,
             tool_name: Arc::from("apply_patch"),
             is_error: false,
@@ -4287,6 +4289,7 @@ mod tests {
             thought_signature: Some("thought-signature".into()),
         };
         let tool_result = LanguageModelToolResult {
+            reduction_kind: None,
             tool_use_id: tool_use_id,
             tool_name: Arc::from("search"),
             is_error: false,

@@ -613,6 +613,7 @@ mod tests {
             prevent_idle_sleep: true,
             single_file_review: false,
             model_parameters: vec![],
+            context_management: Default::default(),
             auto_compact: agent_settings::AutoCompactSettings {
                 enabled: false,
                 threshold: agent_settings::AutoCompactThreshold::DEFAULT,

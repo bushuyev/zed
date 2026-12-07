@@ -549,6 +549,12 @@ pub trait LanguageModelClient: 'static {
         None
     }
 
+    /// Whether unsigned reasoning can be omitted from older, completed assistant
+    /// messages. Opaque and signed state and recent tool rounds must still be retained.
+    fn allows_historical_reasoning_omission(&self) -> bool {
+        false
+    }
+
     /// Whether a successful count represents the provider's effective formatted prompt.
     fn input_token_count_is_exact(&self) -> bool {
         false

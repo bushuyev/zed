@@ -774,6 +774,10 @@ impl LanguageModelProvider for LlamaCppLanguageModelProvider {
 }
 
 impl LanguageModelClient for LlamaCppLanguageModelProvider {
+    fn allows_historical_reasoning_omission(&self) -> bool {
+        true
+    }
+
     fn preflight_context_window(&self, model: &LanguageModel, cx: &App) -> Option<u64> {
         Some(
             self.config(model, cx)

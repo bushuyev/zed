@@ -312,6 +312,7 @@ impl DbThread {
                         tool_results.insert(
                             tool_result.tool_use_id.clone(),
                             language_model::LanguageModelToolResult {
+                                reduction_kind: None,
                                 tool_use_id: tool_result.tool_use_id,
                                 tool_name: name.into(),
                                 is_error: tool_result.is_error,

@@ -1,4 +1,4 @@
-use agent_settings::AutoCompactSettings;
+use agent_settings::{AutoCompactSettings, ContextManagementSettings};
 use anyhow::{Result, ensure};
 use futures::FutureExt;
 use gpui::{AppContext as _, AsyncApp};
@@ -16,6 +16,17 @@ pub(super) struct InputCount {
     pub source: &'static str,
 }
 
+impl InputCount {
+    pub fn reserved_tokens(self, conservative_estimates: bool) -> u64 {
+        if conservative_estimates && self.source != "provider_exact" {
+            self.tokens.saturating_add((self.tokens / 10).max(128))
+        } else {
+            self.tokens
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
 pub(super) struct ContextBudget {
     pub capacity: u64,
     pub input: u64,
@@ -105,6 +116,14 @@ impl ContextBudget {
         self.capacity
             .saturating_sub(self.margin)
             .saturating_sub(tokens)
+    }
+
+    pub fn reduction_watermarks(&self, settings: ContextManagementSettings) -> (u64, u64) {
+        let threshold =
+            ((self.capacity as f64 * settings.reduction_threshold) as u64).clamp(1, self.input);
+        let target = ((self.capacity as f64 * settings.reduction_target) as u64)
+            .min(threshold.saturating_sub(1));
+        (threshold, target)
     }
 
     pub fn exhausted(&self, usage: TokenUsage, output_limit: Option<u64>) -> bool {

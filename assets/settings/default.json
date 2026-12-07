@@ -1335,6 +1335,16 @@
       "recover_on_context_exhaustion": true,
       "max_recovery_attempts": 3,
     },
+    // Reclaim active context without changing the saved conversation.
+    "context_management": {
+      "enabled": false,
+      "reduction_threshold": "50%",
+      "reduction_target": "35%",
+      "protect_recent_messages": 12,
+      "reduce_historical_reasoning": true,
+      "emergency_reduction": true,
+      "log_statistics": true,
+    },
     // Continue the current agent turn after a recoverable model or provider failure.
     "auto_recover": {
       "enabled": true,

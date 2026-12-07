@@ -193,6 +193,47 @@ pub struct AutoCompactSettings {
     pub max_recovery_attempts: u8,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ContextManagementSettings {
+    pub enabled: bool,
+    pub reduction_threshold: f64,
+    pub reduction_target: f64,
+    pub protect_recent_messages: usize,
+    pub reduce_historical_reasoning: bool,
+    pub emergency_reduction: bool,
+    pub log_statistics: bool,
+}
+
+impl Default for ContextManagementSettings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            reduction_threshold: 0.50,
+            reduction_target: 0.35,
+            protect_recent_messages: 12,
+            reduce_historical_reasoning: true,
+            emergency_reduction: true,
+            log_statistics: true,
+        }
+    }
+}
+
+fn context_watermarks(threshold: &str, target: &str) -> anyhow::Result<(f64, f64)> {
+    match (
+        parse_auto_compact_threshold(threshold)?,
+        parse_auto_compact_threshold(target)?,
+    ) {
+        (AutoCompactThreshold::Percentage(threshold), AutoCompactThreshold::Percentage(target))
+            if target < threshold =>
+        {
+            Ok((threshold, target))
+        }
+        _ => anyhow::bail!(
+            "agent.context_management requires percentage watermarks with reduction_target below reduction_threshold"
+        ),
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct AutoRecoverSettings {
     pub enabled: bool,
@@ -307,6 +348,7 @@ pub struct AgentSettings {
     pub single_file_review: bool,
     pub model_parameters: Vec<LanguageModelParameters>,
     pub auto_compact: AutoCompactSettings,
+    pub context_management: ContextManagementSettings,
     pub auto_recover: AutoRecoverSettings,
     pub enable_feedback: bool,
     pub expand_edit_card: bool,
@@ -917,6 +959,32 @@ impl Settings for AgentSettings {
                         as u8,
                 }
             },
+            context_management: {
+                let defaults = ContextManagementSettings::default();
+                let context = agent.context_management.unwrap_or_default();
+                let (reduction_threshold, reduction_target) = context_watermarks(
+                    context.reduction_threshold.as_deref().unwrap_or("50%"),
+                    context.reduction_target.as_deref().unwrap_or("35%"),
+                )
+                .log_err()
+                .unwrap_or((defaults.reduction_threshold, defaults.reduction_target));
+                ContextManagementSettings {
+                    enabled: context.enabled.unwrap_or(defaults.enabled),
+                    reduction_threshold,
+                    reduction_target,
+                    protect_recent_messages: context
+                        .protect_recent_messages
+                        .unwrap_or(defaults.protect_recent_messages)
+                        .clamp(2, 128),
+                    reduce_historical_reasoning: context
+                        .reduce_historical_reasoning
+                        .unwrap_or(defaults.reduce_historical_reasoning),
+                    emergency_reduction: context
+                        .emergency_reduction
+                        .unwrap_or(defaults.emergency_reduction),
+                    log_statistics: context.log_statistics.unwrap_or(defaults.log_statistics),
+                }
+            },
             auto_recover: {
                 let defaults = AutoRecoverSettings::default();
                 let recovery = agent.auto_recover.unwrap_or_default();
@@ -1183,6 +1251,15 @@ mod tests {
             let settings = AgentSettings::get_global(cx);
             assert_eq!(settings.terminal_output_limit_bytes, 4096);
         });
+    }
+
+    #[test]
+    fn context_watermarks_require_ordered_percentages() {
+        assert_eq!(context_watermarks("50%", "35%").unwrap(), (0.50, 0.35));
+        assert!(context_watermarks("50%", "50%").is_err());
+        assert!(context_watermarks("35%", "50%").is_err());
+        assert!(context_watermarks("50000", "35%").is_err());
+        assert!(context_watermarks("50%", "0%").is_err());
     }
 
     #[test]
