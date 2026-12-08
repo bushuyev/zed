@@ -70,6 +70,7 @@ use settings::{
     update_settings_file,
 };
 use std::fmt::Write;
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::{cell::RefCell, ops::ControlFlow};
 use std::{
     collections::BTreeMap,
@@ -2977,7 +2978,8 @@ impl Thread {
             let prompt_id = self.prompt_id.clone();
             let event_stream = event_stream.clone();
             async move |this, cx| {
-                let mut recovery = RecoveryState::default();
+                let mut recovery = RecoveryState::new(cx.update(|cx| AgentSettings::get_global(cx).auto_recover));
+                recovery.execution = Some(prompt_id.clone());
                 let mut summary_requests = 0;
                 let result = if let Some((model, _, Some(request), _)) = compaction {
                     Self::stream_compaction(
@@ -3204,7 +3206,9 @@ impl Thread {
         mut cancellation_rx: watch::Receiver<bool>,
         cx: &mut AsyncApp,
     ) -> Result<()> {
-        let mut recovery = RecoveryState::default();
+        let mut recovery =
+            RecoveryState::new(cx.update(|cx| AgentSettings::get_global(cx).auto_recover));
+        recovery.execution = Some(prompt_id.clone());
         let mut intent = CompletionIntent::UserPrompt;
         let mut approved_preflight = None::<(LanguageModel, ApprovedCompletion)>;
         let mut deferred_compaction = None::<(u64, u8)>;
@@ -3278,10 +3282,12 @@ impl Thread {
                 this.refresh_turn_tools(cx);
                 let mut request = this.build_completion_request(intent, cx)?;
                 recovery.add_instructions(&mut request);
-                if recovery_settings.allow_disable_thinking
-                    && matches!(recovery.continuation, Some((FailureKind::MalformedToolCall | FailureKind::GenerationLimit, 3..)))
+                let can_disable_thinking = recovery_settings.allow_disable_thinking
                     && request.thinking_allowed
-                    && model.supports_disabling_thinking_at_effort(request.thinking_effort.as_deref())
+                    && model.supports_disabling_thinking_at_effort(request.thinking_effort.as_deref());
+                recovery.set_reasoning_override_available(can_disable_thinking);
+                if can_disable_thinking
+                    && matches!(recovery.continuation, Some((FailureKind::MalformedToolCall | FailureKind::MalformedReasoningOnly | FailureKind::GenerationLimit, 3..)))
                 {
                     request.thinking_allowed = false;
                     request.thinking_effort = None;
@@ -3904,10 +3910,7 @@ impl Thread {
             })?;
 
             let end_turn = tool_results.is_empty() && early_tool_results.is_empty();
-            let mut completed_tool = false;
-
             for (owning_message_ix, tool_result) in early_tool_results {
-                completed_tool |= !tool_result.is_error;
                 Self::process_tool_result(
                     this,
                     event_stream,
@@ -3919,7 +3922,6 @@ impl Thread {
                 )?;
             }
             while let Some((owning_message_ix, tool_result)) = tool_results.next().await {
-                completed_tool |= !tool_result.is_error;
                 Self::process_tool_result(
                     this,
                     event_stream,
@@ -4052,9 +4054,12 @@ impl Thread {
                 log::debug!(target: "agent_recovery", "Turn cancelled by user prompt={prompt_id}");
                 return Ok(());
             }
-            if completed_tool {
+            if !end_turn
+                && let Some(tool_round) =
+                    this.read_with(cx, |this, _| this.committed_tool_round(committed_messages))?
+                && recovery.progress(Some(tool_round))
+            {
                 made_compaction_progress = true;
-                recovery.progress();
                 recoveries = 0;
             }
 
@@ -4207,11 +4212,18 @@ impl Thread {
                         kind.description()
                     );
                 }
+                let attempt = recovery.attempt(kind);
+                let strategy = match (kind, attempt) {
+                    (FailureKind::MalformedReasoningOnly, 1) => "regenerate",
+                    (FailureKind::MalformedReasoningOnly, 2) => "corrective_instruction",
+                    (FailureKind::MalformedReasoningOnly, _) => "request_local_thinking_override",
+                    _ => "continue",
+                };
                 log::info!(target: "agent_recovery",
-                    "prompt={prompt_id} provider={provider_name} model={} failure={kind:?} finish={stop_reason:?} malformed_tool_call={malformed_tool_call} input={} output={} retry={} total={} strategy=continue",
+                    "prompt={prompt_id} generation={generation} provider={provider_name} model={} failure={kind:?} finish={stop_reason:?} malformed_tool_call={malformed_tool_call} input={} output={} retry={attempt} total={} strategy={strategy}",
                     model.telemetry_id(), total_input_tokens(usage), usage.output_tokens,
-                    recovery.attempt(kind), recovery.total);
-                recovery.continuation = Some((kind, recovery.attempt(kind)));
+                    recovery.total);
+                recovery.continuation = Some((kind, attempt));
                 if recovery_settings.notify_on_recovery {
                     event_stream.send_retry(recovery.retry_status(
                         kind,
@@ -4223,6 +4235,17 @@ impl Thread {
                     continue;
                 }
             } else {
+                if end_turn && this.read_with(cx, |this, _| {
+                    this.messages.iter().skip(committed_messages).any(|message| {
+                        message.as_agent_message().is_some_and(|message| {
+                            !message.quarantined_markup && message.content.iter().any(|content| {
+                                matches!(content, AgentMessageContent::Text(text) if !text.trim().is_empty())
+                            })
+                        })
+                    })
+                })? {
+                    recovery.progress(None);
+                }
                 if let Some((kind, attempt)) = recovery.continuation.take() {
                     if kind == FailureKind::MalformedReasoningOnly {
                         event_stream.send_retry_completed();
@@ -4275,12 +4298,9 @@ impl Thread {
                 }),
             )
         })?;
-        if !plan_allows_retry
-            || !recovery.begin(kind, settings).map_err(|limit| {
-                // Keep the terminal diagnostics without printing the provider's raw response in logs.
-                limit.context(format!("Final error during {stage}: {error}"))
-            })?
-        {
+        let with_phase =
+            |limit: anyhow::Error| limit.context(format!("Final error during {stage}: {error}"));
+        if !plan_allows_retry || !recovery.check(kind, settings).map_err(with_phase)? {
             return Ok(false);
         }
         let Some(delay) = recovery.backoff(error, settings) else {
@@ -4289,16 +4309,28 @@ impl Thread {
                 kind.description()
             );
         };
-        log::info!(target: "agent_recovery", "thread={thread_id} failure={kind:?} phase={stage} retry={} total={} delay_ms={}", recovery.consecutive, recovery.total, delay.as_millis());
+        log::info!(target: "agent_recovery", "thread={thread_id} failure={kind:?} phase={stage} strategy=backoff next_attempt={} delay_ms={}", recovery.consecutive.saturating_add(1), delay.as_millis());
         if settings.notify_on_recovery {
-            event_stream.send_retry(recovery.retry_status(kind, settings, delay));
+            let mut status = recovery.retry_status(kind, settings, delay);
+            status.attempt += 1;
+            event_stream.send_retry(status);
         }
         let timer = cx.background_executor().timer(delay);
         futures::select_biased! {
-            _ = cancellation_rx.changed().fuse() => {}
+            _ = cancellation_rx.changed().fuse() => return Ok(true),
             _ = timer.fuse() => {}
         }
-        Ok(true)
+        if *cancellation_rx.borrow()
+            || this.read_with(cx, |this, _| {
+                recovery
+                    .execution
+                    .as_ref()
+                    .is_some_and(|execution| execution != &this.prompt_id)
+            })?
+        {
+            return Ok(true);
+        }
+        recovery.begin(kind, settings).map_err(with_phase)
     }
 
     async fn retry_compaction_failure(
@@ -4379,6 +4411,36 @@ impl Thread {
         }
         *already_complete = complete;
         true
+    }
+
+    fn committed_tool_round(&self, first_message: usize) -> Option<(u64, usize)> {
+        let mut signature = 0u64;
+        let mut count = 0usize;
+        for message in self
+            .messages
+            .iter()
+            .skip(first_message)
+            .filter_map(|message| message.as_agent_message())
+        {
+            for part in &message.content {
+                let AgentMessageContent::ToolUse(call) = part else {
+                    continue;
+                };
+                if call.is_input_complete
+                    && let Some(result) = message.tool_results.get(&call.id)
+                    && !result.is_error
+                {
+                    let mut hasher = DefaultHasher::new();
+                    call.name.hash(&mut hasher);
+                    call.input.hash(&mut hasher);
+                    result.content.hash(&mut hasher);
+                    // Tool IDs and parallel completion order can vary between identical rounds.
+                    signature = signature.wrapping_add(hasher.finish());
+                    count += 1;
+                }
+            }
+        }
+        (count > 0).then_some((signature, count))
     }
 
     fn response_without_answer(&self, first_message: usize) -> Option<ResponseEvidence> {
@@ -4673,6 +4735,7 @@ impl Thread {
             let mut last_error = CompactionFailure::new(CompactionFailureKind::RetryLimit);
             let mut recounted = None;
             let mut adapted = false;
+            let mut retry_summary = false;
             for probe in 1..=MAX_SUMMARY_PROBES {
                 if *cancellation_rx.borrow() || started >= MAX_SUMMARY_REQUESTS || *summary_requests >= MAX_SUMMARY_REQUESTS_PER_CYCLE {
                     break;
@@ -4741,6 +4804,22 @@ impl Thread {
                 let available_output = budget.available_output(reserved);
                 let mut model_output_failed = false;
                 if reserved <= budget.hard_input && policy.allowance <= available_output {
+                    if *cancellation_rx.borrow() {
+                        return Ok(ControlFlow::Break(()));
+                    }
+                    if std::mem::take(&mut retry_summary) {
+                        match recovery.begin(FailureKind::Compaction, recovery_settings) {
+                            Ok(true) => {}
+                            Ok(false) => break,
+                            Err(limit) => {
+                                log::warn!(target: "agent_compaction", "prompt={prompt_id} {limit}");
+                                break;
+                            }
+                        }
+                        if recovery_settings.notify_on_recovery {
+                            event_stream.send_retry(recovery.retry_status(FailureKind::Compaction, recovery_settings, Duration::ZERO));
+                        }
+                    }
                     started += 1;
                     *summary_requests += 1;
                     log::info!(target: "agent_compaction",
@@ -4856,7 +4935,9 @@ impl Thread {
                                 && let Some(kind) = FailureKind::from_provider_error(provider_error)
                             {
                                 failed += 1;
-                                if started < MAX_SUMMARY_REQUESTS {
+                                if started < MAX_SUMMARY_REQUESTS
+                                    && *summary_requests < MAX_SUMMARY_REQUESTS_PER_CYCLE
+                                {
                                     match Self::retry_provider_error(
                                         this, event_stream, &mut cancellation_rx, recovery, recovery_settings,
                                         kind, provider_error, "managed compaction", cx,
@@ -4900,7 +4981,7 @@ impl Thread {
                     if started >= MAX_SUMMARY_REQUESTS {
                         break;
                     }
-                    match recovery.begin(FailureKind::Compaction, recovery_settings) {
+                    match recovery.check(FailureKind::Compaction, recovery_settings) {
                         Ok(true) => {}
                         Ok(false) => break,
                         Err(limit) => {
@@ -4908,9 +4989,7 @@ impl Thread {
                             break;
                         }
                     }
-                    if recovery_settings.notify_on_recovery {
-                        event_stream.send_retry(recovery.retry_status(FailureKind::Compaction, recovery_settings, Duration::ZERO));
-                    }
+                    retry_summary = true;
                     let changed = policy.adapt(last_error.kind, available_output);
                     if !adapted && changed {
                         adapted = true;
@@ -10469,7 +10548,7 @@ mod tests {
         let model = configure_preflight_for_test(&thread, &fake, cx);
         cx.update(|cx| {
             let mut settings = AgentSettings::get_global(cx).clone();
-            settings.auto_recover.max_total_attempts = 2;
+            settings.auto_recover.max_total_attempts = Some(2);
             AgentSettings::override_global(settings, cx);
         });
         let events = start_adaptive_compaction(
@@ -13217,8 +13296,8 @@ mod tests {
             "rate limited".to_string(),
             Some(delay),
         );
-        let mut recovery = RecoveryState::default();
         let settings = AutoRecoverSettings::default();
+        let mut recovery = RecoveryState::new(settings);
         assert_eq!(
             FailureKind::from_provider_error(&error),
             Some(FailureKind::Provider)

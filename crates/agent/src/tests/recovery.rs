@@ -207,7 +207,9 @@ async fn test_malformed_and_unknown_tool_calls_get_bounded_corrections(cx: &mut 
         .filter_map(Result::err)
         .collect::<Vec<_>>();
     assert_eq!(errors.len(), 1);
-    assert!(format!("{:#}", errors[0]).contains("2 consecutive attempts and 2 total attempts"));
+    assert!(
+        format!("{:#}", errors[0]).contains("2 consecutive attempts without meaningful progress")
+    );
     assert!(test.fake.pending_completions_for(&test.model).is_empty());
 }
 
@@ -371,7 +373,7 @@ async fn test_successful_tool_resets_consecutive_but_not_total_recovery_limit(
         cx,
         AutoRecoverSettings {
             max_consecutive_failures: 1,
-            max_total_attempts: 2,
+            max_total_attempts: Some(2),
             ..Default::default()
         },
     )
@@ -383,8 +385,7 @@ async fn test_successful_tool_resets_consecutive_but_not_total_recovery_limit(
         finish(&test, StopReason::ToolUse, cx);
         assert!(retry_instructions(&retry_request(&test)).contains("malformed"));
 
-        test.fake
-            .send_last_event(&test.model, tool_call(id, EchoTool::NAME, true));
+        test.fake.send_last_event(&test.model, productive_echo(id));
         finish(&test, StopReason::ToolUse, cx);
         assert!(retry_request(&test).messages.iter().flat_map(|message| &message.content).any(|part| {
             matches!(part, MessageContent::ToolResult(result) if result.tool_use_id == id.into() && !result.is_error)
@@ -407,7 +408,7 @@ async fn test_successful_tool_resets_consecutive_but_not_total_recovery_limit(
             .iter()
             .any(|event| event.as_ref().is_err_and(|error| error
                 .to_string()
-                .contains("0 consecutive attempts and 2 total attempts")))
+                .contains("configured lifetime limit of 2 total attempts")))
     );
 }
 
@@ -776,4 +777,124 @@ async fn test_reasoning_only_recovery_leaves_compaction_validation_to_its_own_pa
         event,
         Ok(ThreadEvent::GenerationDiscarded | ThreadEvent::Retry(_) | ThreadEvent::RetryCompleted)
     )));
+}
+
+fn productive_echo(step: &str) -> LanguageModelCompletionEvent {
+    let input = json!({"text": step});
+    LanguageModelCompletionEvent::ToolUse(LanguageModelToolUse {
+        id: step.to_owned().into(),
+        name: EchoTool::NAME.into(),
+        raw_input: input.to_string(),
+        input: language_model::LanguageModelToolUseInput::Json(input),
+        is_input_complete: true,
+        thought_signature: None,
+    })
+}
+
+#[gpui::test]
+async fn test_long_turn_replenishes_credits_past_ten_recoveries(cx: &mut TestAppContext) {
+    let (test, events) = start(cx, AutoRecoverSettings::default()).await;
+    for step in 0..200 {
+        if step < 180 && step % 6 == 0 {
+            let original = retry_request(&test);
+            send_reasoning(&test, REASONING_TOOL_MARKUP);
+            finish(&test, StopReason::EndTurn, cx);
+            assert_eq!(retry_request(&test), original, "at step {step}");
+        }
+        test.fake
+            .send_last_event(&test.model, productive_echo(&format!("step-{step}")));
+        finish(&test, StopReason::ToolUse, cx);
+    }
+    test.fake.send_last_text(&test.model, "Completed all steps");
+    finish(&test, StopReason::EndTurn, cx);
+    let events = events.collect::<Vec<_>>().await;
+    assert!(events.iter().all(Result::is_ok));
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| matches!(event, Ok(ThreadEvent::Retry(_))))
+            .count(),
+        30
+    );
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| matches!(event,
+                Ok(ThreadEvent::ToolCallUpdate(acp_thread::ToolCallUpdate::V2(update)))
+                    if update.status == MaybeUndefined::Value(acp_v2::ToolCallStatus::Completed)
+            ))
+            .count(),
+        200
+    );
+}
+
+#[gpui::test]
+async fn test_parallel_results_only_earn_one_progress_event(cx: &mut TestAppContext) {
+    let (test, events) = start(
+        cx,
+        AutoRecoverSettings {
+            max_recovery_credits: 1,
+            ..Default::default()
+        },
+    )
+    .await;
+    send_reasoning(&test, REASONING_TOOL_MARKUP);
+    finish(&test, StopReason::EndTurn, cx);
+    for step in ["first", "second", "third"] {
+        test.fake
+            .send_last_event(&test.model, productive_echo(step));
+    }
+    finish(&test, StopReason::ToolUse, cx);
+    send_reasoning(&test, REASONING_TOOL_MARKUP);
+    finish(&test, StopReason::EndTurn, cx);
+    assert!(test.fake.pending_completions_for(&test.model).is_empty());
+    assert!(events.collect::<Vec<_>>().await.iter().any(|event| {
+        event
+            .as_ref()
+            .is_err_and(|error| error.to_string().contains("Recovery credits ran out"))
+    }));
+}
+
+#[gpui::test]
+async fn test_reasoning_override_only_applies_to_the_third_retry(cx: &mut TestAppContext) {
+    let (test, events) = start(
+        cx,
+        AutoRecoverSettings {
+            allow_disable_thinking: true,
+            ..Default::default()
+        },
+    )
+    .await;
+    // Restart explicitly so thinking is enabled on the original generation.
+    let original = retry_request(&test);
+    test.thread.update(cx, |thread, cx| thread.cancel(cx)).await;
+    assert!(test.fake.is_stream_closed(&test.model, &original));
+    test.fake.end_last(&test.model);
+    drop(events);
+    let events = test.thread.update(cx, |thread, cx| {
+        thread.set_thinking_enabled(true, cx);
+        thread.resume(cx).unwrap()
+    });
+    cx.run_until_parked();
+    assert!(retry_request(&test).thinking_allowed);
+    for attempt in 1..=3 {
+        send_reasoning(&test, REASONING_TOOL_MARKUP);
+        finish(&test, StopReason::EndTurn, cx);
+        let retry = retry_request(&test);
+        assert_eq!(retry.thinking_allowed, attempt < 3);
+    }
+    test.fake
+        .send_last_event(&test.model, productive_echo("recovered-step"));
+    finish(&test, StopReason::ToolUse, cx);
+    let request = retry_request(&test);
+    assert!(request.thinking_allowed);
+    assert!(
+        request
+            .messages
+            .iter()
+            .all(|message| !message.string_contents().contains("Agent recovery:"))
+    );
+    test.fake.send_last_text(&test.model, "Done");
+    finish(&test, StopReason::EndTurn, cx);
+    assert!(events.collect::<Vec<_>>().await.iter().all(Result::is_ok));
 }

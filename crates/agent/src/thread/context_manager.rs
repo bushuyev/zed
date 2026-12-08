@@ -792,7 +792,7 @@ mod tests {
                 .bytes_saved,
             0
         );
-        let mut fresh = original.clone();
+        let mut fresh = original;
         context.apply_retention(&mut fresh, settings, true, false);
         assert_eq!(fresh, request);
     }

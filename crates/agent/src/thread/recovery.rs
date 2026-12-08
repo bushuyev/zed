@@ -1,4 +1,7 @@
-use std::time::{Duration, Instant};
+use std::{
+    collections::VecDeque,
+    time::{Duration, Instant},
+};
 
 use agent_settings::AutoRecoverSettings;
 use anyhow::{Result, bail};
@@ -34,7 +37,8 @@ pub(super) enum FailureKind {
     Compaction,
 }
 
-pub(super) const MAX_REASONING_RETRIES: u16 = 2;
+const MAX_REASONING_RETRIES: u16 = 2;
+const RECENT_TOOL_ROUNDS: usize = 8;
 
 impl FailureKind {
     pub(super) fn from_provider_error(error: &LanguageModelCompletionError) -> Option<Self> {
@@ -116,52 +120,163 @@ impl FailureKind {
     }
 }
 
-#[derive(Default)]
 pub(super) struct RecoveryState {
     pub consecutive: u16,
-    pub total: u16,
+    pub total: u64,
     pub continuation: Option<(FailureKind, u16)>,
+    pub reasoning_limit: u16,
     reasoning_retries: u16,
+    credits: u16,
+    max_credits: u16,
+    refill_interval: u16,
+    progress_since_refill: u16,
+    productive_generations: u64,
+    successful_recoveries: u64,
+    failed_recoveries: u64,
+    pending_attempt: bool,
+    recent_tool_rounds: VecDeque<(u64, usize)>,
+    pub execution: Option<super::PromptId>,
 }
 
 impl RecoveryState {
+    pub(super) fn new(settings: AutoRecoverSettings) -> Self {
+        Self {
+            consecutive: 0,
+            total: 0,
+            continuation: None,
+            reasoning_limit: MAX_REASONING_RETRIES,
+            reasoning_retries: 0,
+            credits: settings.max_recovery_credits,
+            max_credits: settings.max_recovery_credits,
+            refill_interval: settings.progress_per_recovery_credit.max(1),
+            progress_since_refill: 0,
+            productive_generations: 0,
+            successful_recoveries: 0,
+            failed_recoveries: 0,
+            pending_attempt: false,
+            recent_tool_rounds: VecDeque::new(),
+            execution: None,
+        }
+    }
+
+    pub(super) fn check(&self, kind: FailureKind, settings: AutoRecoverSettings) -> Result<bool> {
+        let denied = if !kind.enabled(settings) {
+            Some(("disabled", None))
+        } else if kind == FailureKind::MalformedReasoningOnly
+            && self.reasoning_retries >= self.reasoning_limit
+        {
+            Some((
+                "malformed_retry_limit",
+                Some(format!(
+                    "Automatic recovery stopped after {} retries.",
+                    self.reasoning_limit
+                )),
+            ))
+        } else if self.consecutive >= settings.max_consecutive_failures {
+            Some((
+                "consecutive_attempts_exhausted",
+                Some(format!(
+                    "Recovery stopped after {} consecutive attempts without meaningful progress.",
+                    self.consecutive
+                )),
+            ))
+        } else if let Some(limit) = settings
+            .max_total_attempts
+            .filter(|limit| self.total >= u64::from(*limit))
+        {
+            Some((
+                "configured_lifetime_limit",
+                Some(format!(
+                    "Recovery reached the configured lifetime limit of {limit} total attempts."
+                )),
+            ))
+        } else if self.credits == 0 {
+            Some((
+                "recovery_credits_exhausted",
+                Some(
+                    "Recovery credits ran out because failures outpaced committed progress."
+                        .to_owned(),
+                ),
+            ))
+        } else {
+            None
+        };
+        if let Some((reason, message)) = denied {
+            if message.is_some() {
+                log::warn!(target: "agent_recovery",
+                    "prompt={:?} failure={kind:?} decision=deny reason={reason} consecutive={} max_consecutive={} lifetime_attempts={} available_credits={} maximum_credits={} productive_generations={} successful_recoveries={} failed_recoveries={}",
+                    self.execution, self.consecutive, settings.max_consecutive_failures, self.total, self.credits, self.max_credits, self.productive_generations, self.successful_recoveries, self.failed_recoveries);
+            }
+            if let Some(message) = message {
+                bail!(
+                    "{}. {message} Completed work is preserved. Use Retry Generation to resume this thread.",
+                    kind.description()
+                );
+            }
+            return Ok(false);
+        }
+        Ok(true)
+    }
+
     pub(super) fn begin(
         &mut self,
         kind: FailureKind,
         settings: AutoRecoverSettings,
     ) -> Result<bool> {
-        if !kind.enabled(settings) {
+        if std::mem::take(&mut self.pending_attempt) {
+            self.failed_recoveries = self.failed_recoveries.saturating_add(1);
+        }
+        if !self.check(kind, settings)? {
             return Ok(false);
         }
-        if kind == FailureKind::MalformedReasoningOnly
-            && self.reasoning_retries >= MAX_REASONING_RETRIES
-        {
-            bail!(
-                "{}. Automatic recovery stopped after {MAX_REASONING_RETRIES} retries. Completed work is preserved. Use Retry Generation to resume this thread.",
-                kind.description(),
-            );
-        }
-        if self.consecutive >= settings.max_consecutive_failures
-            || self.total >= settings.max_total_attempts
-        {
-            bail!(
-                "{}. Recovery stopped after {} consecutive attempts and {} total attempts. Completed work is preserved. You can resume this thread.",
-                kind.description(),
-                self.consecutive,
-                self.total,
-            );
-        }
-        self.consecutive += 1;
-        self.total += 1;
+        self.credits -= 1;
+        self.consecutive = self.consecutive.saturating_add(1);
+        self.total = self.total.saturating_add(1);
+        self.pending_attempt = true;
         if kind == FailureKind::MalformedReasoningOnly {
             self.reasoning_retries += 1;
         }
+        log::info!(target: "agent_recovery",
+            "prompt={:?} failure={kind:?} decision=retry consecutive={} max_consecutive={} lifetime_attempts={} available_credits={} maximum_credits={} productive_generations={} successful_recoveries={}",
+            self.execution, self.consecutive, settings.max_consecutive_failures, self.total, self.credits, self.max_credits, self.productive_generations, self.successful_recoveries);
         Ok(true)
     }
 
-    pub(super) fn progress(&mut self) {
+    pub(super) fn progress(&mut self, tool_round: Option<(u64, usize)>) -> bool {
+        if let Some(round) = tool_round {
+            if self.recent_tool_rounds.contains(&round) {
+                log::debug!(target: "agent_recovery", "prompt={:?} outcome=repeated_tool_round", self.execution);
+                return false;
+            }
+            if self.recent_tool_rounds.len() == RECENT_TOOL_ROUNDS {
+                self.recent_tool_rounds.pop_front();
+            }
+            self.recent_tool_rounds.push_back(round);
+        }
         self.consecutive = 0;
         self.reasoning_retries = 0;
+        self.productive_generations = self.productive_generations.saturating_add(1);
+        if self.credits < self.max_credits {
+            self.progress_since_refill += 1;
+            if self.progress_since_refill >= self.refill_interval {
+                self.credits += 1;
+                self.progress_since_refill = 0;
+                log::debug!(target: "agent_recovery",
+                    "prompt={:?} outcome=credit_replenished available_credits={} maximum_credits={} productive_generations={}",
+                    self.execution, self.credits, self.max_credits, self.productive_generations);
+            }
+        }
+        if std::mem::take(&mut self.pending_attempt) {
+            self.successful_recoveries = self.successful_recoveries.saturating_add(1);
+            log::info!(target: "agent_recovery",
+                "prompt={:?} outcome=committed_progress lifetime_attempts={} successful_recoveries={} available_credits={} productive_generations={}",
+                self.execution, self.total, self.successful_recoveries, self.credits, self.productive_generations);
+        }
+        true
+    }
+
+    pub(super) fn set_reasoning_override_available(&mut self, available: bool) {
+        self.reasoning_limit = MAX_REASONING_RETRIES + u16::from(available);
     }
 
     pub(super) fn attempt(&self, kind: FailureKind) -> u16 {
@@ -182,9 +297,9 @@ impl RecoveryState {
             last_error: kind.description().into(),
             attempt: self.attempt(kind) as usize,
             max_attempts: if kind == FailureKind::MalformedReasoningOnly {
-                MAX_REASONING_RETRIES
+                self.reasoning_limit
                     .min(settings.max_consecutive_failures)
-                    .min(settings.max_total_attempts)
+                    .min(settings.max_total_attempts.unwrap_or(u16::MAX))
             } else {
                 settings.max_consecutive_failures
             } as usize,
@@ -208,7 +323,7 @@ impl RecoveryState {
             // error instead of sending a request before its retry window opens.
             return (*delay <= settings.max_backoff).then_some(*delay);
         }
-        let multiplier = 1u32 << self.consecutive.saturating_sub(1).min(30);
+        let multiplier = 1u32 << self.consecutive.min(30);
         Some(
             crate::jitter_retry_delay(settings.initial_backoff.saturating_mul(multiplier))
                 .min(settings.max_backoff),
@@ -350,15 +465,56 @@ mod tests {
     fn progress_resets_only_the_consecutive_limit() {
         let policy = AutoRecoverSettings {
             max_consecutive_failures: 1,
-            max_total_attempts: 2,
+            max_total_attempts: Some(2),
             ..Default::default()
         };
-        let mut state = RecoveryState::default();
+        let mut state = RecoveryState::new(policy);
         assert!(state.begin(FailureKind::Context, policy).unwrap());
         assert!(state.begin(FailureKind::Stream, policy).is_err());
-        state.progress();
+        state.progress(None);
         assert!(state.begin(FailureKind::Provider, policy).unwrap());
-        state.progress();
+        state.progress(None);
         assert!(state.begin(FailureKind::MalformedToolCall, policy).is_err());
+    }
+
+    #[test]
+    fn credit_refill_saturates_and_repeated_rounds_do_not_count() {
+        let policy = AutoRecoverSettings {
+            max_recovery_credits: 1,
+            progress_per_recovery_credit: 3,
+            ..Default::default()
+        };
+        let mut state = RecoveryState::new(policy);
+        for signature in 0..15 {
+            assert!(state.progress(Some((signature, 1))));
+        }
+        assert_eq!(state.credits, 1);
+        assert!(state.begin(FailureKind::Stream, policy).unwrap());
+        assert!(!state.progress(Some((14, 1))));
+        assert_eq!(state.consecutive, 1);
+        assert!(state.progress(Some((15, 1))));
+        assert!(state.progress(Some((16, 1))));
+        assert_eq!(state.credits, 0);
+        assert!(state.progress(Some((17, 1))));
+        assert_eq!(state.credits, 1);
+        assert_eq!(state.productive_generations, 18);
+        assert_eq!(state.successful_recoveries, 1);
+    }
+
+    #[test]
+    fn recovery_categories_share_a_no_progress_limit() {
+        let policy = AutoRecoverSettings::default();
+        let mut state = RecoveryState::new(policy);
+        for kind in [
+            FailureKind::MalformedReasoningOnly,
+            FailureKind::Provider,
+            FailureKind::Context,
+        ] {
+            assert!(state.begin(kind, policy).unwrap());
+        }
+        let error = state.begin(FailureKind::Compaction, policy).unwrap_err();
+        assert!(error.to_string().contains("3 consecutive attempts"));
+        assert_eq!(state.total, 3);
+        assert_eq!(state.credits, 7);
     }
 }

@@ -1348,8 +1348,10 @@
     // Continue the current agent turn after a recoverable model or provider failure.
     "auto_recover": {
       "enabled": true,
-      "max_consecutive_failures": 4,
-      "max_total_attempts": 100,
+      "max_consecutive_failures": 3,
+      "max_total_attempts": null,
+      "max_recovery_credits": 10,
+      "progress_per_recovery_credit": 3,
       "recover_tool_calls": true,
       "recover_generation_exhaustion": true,
       "recover_stream_errors": true,

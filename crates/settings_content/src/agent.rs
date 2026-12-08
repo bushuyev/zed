@@ -265,10 +265,14 @@ pub struct ContextManagementSettingsContent {
 pub struct AutoRecoverSettingsContent {
     /// Attempt automatic recovery in the current turn.
     pub enabled: Option<bool>,
-    /// Maximum retries without a successful tool result.
+    /// Maximum retries without committed progress. Zero disables retries.
     pub max_consecutive_failures: Option<u16>,
-    /// Maximum retries in a turn, including provider and context recovery.
+    /// Optional lifetime retry cap for a single execution. Omit for replenishable credits alone.
     pub max_total_attempts: Option<u16>,
+    /// Initial and maximum retry credits for an execution. Zero disables retries.
+    pub max_recovery_credits: Option<u16>,
+    /// Productive generations needed to earn one retry credit. Zero is treated as one.
+    pub progress_per_recovery_credit: Option<u16>,
     /// Regenerate malformed, incomplete or undispatchable tool calls.
     pub recover_tool_calls: Option<bool>,
     /// Continue after the model reaches its generation limit.

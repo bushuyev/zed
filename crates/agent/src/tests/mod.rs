@@ -4989,7 +4989,7 @@ async fn test_send_max_retries_exceeded(cx: &mut TestAppContext) {
     }
     assert_eq!(errors.len(), 1);
     let error = format!("{:#}", errors[0]);
-    assert!(error.contains("Recovery stopped after 4 consecutive attempts"));
+    assert!(error.contains("Recovery stopped after 3 consecutive attempts"));
     assert!(error.contains("API servers are overloaded"));
 }
 
@@ -7651,14 +7651,15 @@ async fn test_subagent_compaction_exhausts_transient_retries(cx: &mut TestAppCon
     let test = SubagentCompactionTest::new(cx).await;
     let send = test.send("subagent task prompt", cx);
     test.tool_round(950_000, cx);
-    for request_index in 0..5 {
+    let limit = agent_settings::AutoRecoverSettings::default().max_consecutive_failures;
+    for request_index in 0..=limit {
         test.fail_compaction(
             http_client::StatusCode::SERVICE_UNAVAILABLE,
             Some(Duration::from_secs(3)),
             cx,
         );
         assert_eq!(test.fake.pending_completions(), Vec::new());
-        if request_index < 4 {
+        if request_index < limit {
             test.assert_running(cx);
             cx.executor()
                 .advance_clock(crate::maximum_retry_delay_with_jitter(Duration::from_secs(
@@ -7670,7 +7671,7 @@ async fn test_subagent_compaction_exhausts_transient_retries(cx: &mut TestAppCon
     let error = send.await.unwrap_err().to_string();
     assert!(error.contains("Automatic context compaction failed"));
     assert!(error.contains("compaction provider error"));
-    assert!(error.contains("4 consecutive attempts and 4 total attempts"));
+    assert!(error.contains("3 consecutive attempts without meaningful progress"));
     assert!(error.ends_with("partial work"));
     test.assert_stopped(cx);
     test.assert_no_compaction(cx).await;

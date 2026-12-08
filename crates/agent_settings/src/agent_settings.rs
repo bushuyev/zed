@@ -238,7 +238,9 @@ fn context_watermarks(threshold: &str, target: &str) -> anyhow::Result<(f64, f64
 pub struct AutoRecoverSettings {
     pub enabled: bool,
     pub max_consecutive_failures: u16,
-    pub max_total_attempts: u16,
+    pub max_total_attempts: Option<u16>,
+    pub max_recovery_credits: u16,
+    pub progress_per_recovery_credit: u16,
     pub recover_tool_calls: bool,
     pub recover_generation_exhaustion: bool,
     pub recover_stream_errors: bool,
@@ -254,8 +256,10 @@ impl Default for AutoRecoverSettings {
     fn default() -> Self {
         Self {
             enabled: true,
-            max_consecutive_failures: 4,
-            max_total_attempts: 100,
+            max_consecutive_failures: 3,
+            max_total_attempts: None,
+            max_recovery_credits: 10,
+            progress_per_recovery_credit: 3,
             recover_tool_calls: true,
             recover_generation_exhaustion: true,
             recover_stream_errors: true,
@@ -997,10 +1001,15 @@ impl Settings for AgentSettings {
                         .max_consecutive_failures
                         .unwrap_or(defaults.max_consecutive_failures)
                         .min(30),
-                    max_total_attempts: recovery
-                        .max_total_attempts
-                        .unwrap_or(defaults.max_total_attempts)
+                    max_total_attempts: recovery.max_total_attempts.map(|limit| limit.min(1000)),
+                    max_recovery_credits: recovery
+                        .max_recovery_credits
+                        .unwrap_or(defaults.max_recovery_credits)
                         .min(1000),
+                    progress_per_recovery_credit: recovery
+                        .progress_per_recovery_credit
+                        .unwrap_or(defaults.progress_per_recovery_credit)
+                        .max(1),
                     recover_tool_calls: recovery
                         .recover_tool_calls
                         .unwrap_or(defaults.recover_tool_calls),
