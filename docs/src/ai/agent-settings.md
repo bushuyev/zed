@@ -88,26 +88,30 @@ You can compact a Zed Agent thread manually at any time by typing `/compact` in 
 
 The built-in agent can retry interrupted responses and continue the same turn after malformed tool calls or a generation limit. It retains completed tool results and file edits. Incomplete invocations stay in the transcript with their recorded outcome, while the model gets a short instruction to continue using structured calls. A failed build, test, or command remains a tool result the agent can act on. Tool permissions and sandboxing apply to every new invocation.
 
-When a generation ends normally with recognizable tool-call markup in its reasoning and produces neither an answer nor a structured tool call, Zed discards that generation and retries from the committed conversation. The first retry uses the same context and model. A second retry adds a temporary instruction to use the structured tool interface. Successful compaction and previous tool results remain in place. The existing `recover_tool_calls` setting and turn-wide recovery limits apply, with at most two retries for the same failed generation. Outside this recovery sequence, empty replies and reasoning-only replies without recognizable markup are logged at debug level.
+When a generation ends normally with recognizable tool-call markup in its reasoning and produces neither an answer nor a structured tool call, Zed discards that generation and retries from the committed conversation. The first retry uses the same context and model. A second retry adds a temporary instruction to use the structured tool interface. If `allow_disable_thinking` is enabled and the model supports it, a third retry can disable thinking for that request. Successful compaction and previous tool results remain in place. Outside this recovery sequence, Zed logs empty replies and reasoning-only replies without recognizable markup at debug level.
 
-Temporary provider failures and interrupted streams use cancellable backoff. Zed honors `Retry-After` when the requested delay fits the configured maximum. If it exceeds that maximum, the agent reports the failure and lets you resume later. Confirmed context exhaustion uses [context compaction](#llama-cpp-context-recovery) with its own limit and shares the turn’s recovery budget. **Retry Generation** can resume a turn that stopped after exhausting its retries.
+Each turn starts with a full recovery budget. A retry costs one credit, and each set of three productive generations earns back one credit by default. A generation counts once when it commits a successful tool result or produces a usable final answer. Parallel results count together. Recent tool rounds with identical inputs and results, empty replies, and auxiliary requests such as compaction and title generation earn no credit.
+
+Temporary provider failures and interrupted streams use cancellable backoff. Zed honors `Retry-After` when the requested delay fits the configured maximum. If it exceeds that maximum, the agent reports the failure and lets you resume later. Confirmed context exhaustion uses [context compaction](#llama-cpp-context-recovery) with its own limit and shares the turn’s recovery budget. If recovery stops, **Retry Generation** resumes from the committed conversation with a fresh budget.
 
 All options are under `agent.auto_recover`.
 
-| Setting                         | Default  | Effect                                                                                                                      |
-| ------------------------------- | -------- | --------------------------------------------------------------------------------------------------------------------------- |
-| `enabled`                       | `true`   | Automatically retry recoverable failures, including context exhaustion if enabled in `auto_compact`.                        |
-| `max_consecutive_failures`      | `4`      | Maximum recovery attempts without a successful tool result.                                                                 |
-| `max_total_attempts`            | `100`    | Maximum automatic recovery attempts in one turn, even when tools succeed between failures.                                  |
-| `recover_tool_calls`            | `true`   | Request a corrected invocation for malformed, incomplete, duplicate, or unknown tool calls.                                 |
-| `recover_generation_exhaustion` | `true`   | Continue after a generation limit.                                                                                          |
-| `recover_stream_errors`         | `true`   | Retry interrupted or invalid streams.                                                                                       |
-| `recover_provider_errors`       | `true`   | Retry temporary HTTP and connection failures.                                                                               |
-| `allow_disable_thinking`        | `false`  | Allow a request-local thinking override after repeated malformed responses or generation limits when the model supports it. |
-| `initial_backoff_ms`            | `5000`   | Initial retry delay before jitter for provider and stream failures.                                                         |
-| `max_backoff_ms`                | `30000`  | Maximum retry delay, including jitter and provider-requested waits.                                                         |
-| `stream_idle_timeout_ms`        | `300000` | Time to wait for a request or stream without model events. Set `0` to disable the idle timeout.                             |
-| `notify_on_recovery`            | `true`   | Show recovery progress in the agent panel.                                                                                  |
+| Setting                         | Default  | Effect                                                                                                                        |
+| ------------------------------- | -------- | ----------------------------------------------------------------------------------------------------------------------------- |
+| `enabled`                       | `true`   | Automatically retry recoverable failures, including context exhaustion if enabled in `auto_compact`.                          |
+| `max_consecutive_failures`      | `3`      | Maximum recovery attempts without committed progress, shared across failure categories. Set `0` to prevent automatic retries. |
+| `max_recovery_credits`          | `10`     | Starting and maximum number of recovery credits per turn. Set `0` to prevent automatic retries.                               |
+| `progress_per_recovery_credit`  | `3`      | Productive generations required to restore one credit. Values below `1` are treated as `1`.                                   |
+| `max_total_attempts`            | `null`   | Optional fixed cap on retries per turn. Explicit numeric values in existing settings still apply.                             |
+| `recover_tool_calls`            | `true`   | Request a corrected invocation for malformed, incomplete, duplicate, or unknown tool calls.                                   |
+| `recover_generation_exhaustion` | `true`   | Continue after a generation limit.                                                                                            |
+| `recover_stream_errors`         | `true`   | Retry interrupted or invalid streams.                                                                                         |
+| `recover_provider_errors`       | `true`   | Retry temporary HTTP and connection failures.                                                                                 |
+| `allow_disable_thinking`        | `false`  | Allow a request-local thinking override after repeated malformed responses or generation limits when the model supports it.   |
+| `initial_backoff_ms`            | `5000`   | Initial retry delay before jitter for provider and stream failures.                                                           |
+| `max_backoff_ms`                | `30000`  | Maximum retry delay, including jitter and provider-requested waits.                                                           |
+| `stream_idle_timeout_ms`        | `300000` | Time to wait for a request or stream without model events. Set `0` to disable the idle timeout.                               |
+| `notify_on_recovery`            | `true`   | Show recovery progress in the agent panel.                                                                                    |
 
 For a local model running unattended, you can increase the attempt limits and shorten the initial delay while keeping thinking at its normal setting.
 
@@ -117,7 +121,9 @@ For a local model running unattended, you can increase the attempt limits and sh
     "auto_recover": {
       "enabled": true,
       "max_consecutive_failures": 5,
-      "max_total_attempts": 100,
+      "max_recovery_credits": 10,
+      "progress_per_recovery_credit": 3,
+      "max_total_attempts": null,
       "initial_backoff_ms": 1000,
       "max_backoff_ms": 30000,
       "allow_disable_thinking": false
@@ -133,6 +139,8 @@ For a local model running unattended, you can increase the attempt limits and sh
 ```
 
 ### Preflight and recovery for llama.cpp {#llama-cpp-context-recovery}
+
+Set `language_models.llama.cpp.auto_discover` to `false` to stop background model listing, capability probes, and model event connections. Models listed in `available_models` remain available for inference. If discovery is enabled and the endpoint returns HTTP 404, 405, or 501 for `/models/sse`, Zed continues without model event updates for that configuration.
 
 The native llama.cpp provider counts the pending request before inference, including tool definitions and results. The server counts the formatted request through `POST /v1/chat/completions/input_tokens`. If that endpoint is unavailable, Zed uses a conservative local estimate. The effective context window is the smaller of the configured limit and the runtime per-slot capacity when the server reports it.
 

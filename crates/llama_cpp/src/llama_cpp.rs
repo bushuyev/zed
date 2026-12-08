@@ -709,6 +709,24 @@ pub async fn get_props(
     Ok(props)
 }
 
+#[derive(Debug)]
+pub struct ModelEventStreamHttpError {
+    pub status: http::StatusCode,
+    pub retry_after: Option<Duration>,
+}
+
+impl std::fmt::Display for ModelEventStreamHttpError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            formatter,
+            "llama.cpp model event stream returned HTTP {}",
+            self.status
+        )
+    }
+}
+
+impl std::error::Error for ModelEventStreamHttpError {}
+
 /// Opens the router's `GET /models/sse` event stream. Each item is one parsed
 /// event; the stream ends when the connection closes. Only available on builds
 /// that expose `/models/sse` (router mode).
@@ -729,15 +747,13 @@ pub async fn stream_model_events(
         .extra_headers(extra_headers)
         .body(AsyncBody::default())?;
 
-    let mut response = client.send(request).await?;
+    let response = client.send(request).await?;
     if !response.status().is_success() {
-        let mut body = String::new();
-        response.body_mut().read_to_string(&mut body).await?;
-        anyhow::bail!(
-            "Failed to open llama.cpp model event stream: {} {}",
-            response.status(),
-            body,
-        );
+        return Err(ModelEventStreamHttpError {
+            status: response.status(),
+            retry_after: http_client::retry_after(response.headers()),
+        }
+        .into());
     }
 
     let reader = BufReader::new(response.into_body());

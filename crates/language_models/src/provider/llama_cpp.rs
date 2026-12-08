@@ -15,8 +15,8 @@ use language_model::{
     Role, SubPageProviderSettings, env_var, unavailable_error,
 };
 use llama_cpp::{
-    LLAMA_CPP_API_URL, ModelEntry, PROVIDER_NAME, Props, get_models, get_props,
-    stream_chat_completion, stream_model_events,
+    LLAMA_CPP_API_URL, ModelEntry, ModelEventStreamHttpError, PROVIDER_NAME, Props, get_models,
+    get_props, stream_chat_completion, stream_model_events,
 };
 pub use settings::LlamaCppAvailableModel as AvailableModel;
 use settings::{Settings, SettingsStore, update_settings_file};
@@ -76,6 +76,7 @@ pub struct State {
     last_fetch_models_error: Option<String>,
     /// Router-mode task on `/models/sse`; re-runs discovery as models load/unload.
     model_event_task: Option<Task<()>>,
+    model_event_blocked: bool,
     /// Same `Arc` as the provider's; re-discovery keeps these cells in sync.
     capability_cells: CapabilityCells,
     /// Same `Arc` as the provider's; the event stream updates it as a model loads.
@@ -83,8 +84,24 @@ pub struct State {
 }
 
 impl State {
-    fn is_authenticated(&self) -> bool {
-        !self.fetched_models.is_empty()
+    fn is_authenticated(&self, cx: &App) -> bool {
+        let settings = LlamaCppLanguageModelProvider::settings(cx);
+        if settings.auto_discover {
+            !self.fetched_models.is_empty()
+        } else {
+            !settings.available_models.is_empty()
+        }
+    }
+
+    fn reset_discovery(&mut self, cx: &mut Context<Self>) {
+        self.fetch_model_task = None;
+        self.model_event_task = None;
+        self.model_event_blocked = false;
+        self.fetched_models.clear();
+        self.last_fetch_models_error = None;
+        write_recover(&self.loading_progress).clear();
+        let models = compute_effective_models(&[], LlamaCppLanguageModelProvider::settings(cx));
+        sync_capability_cells(&self.capability_cells, &models);
     }
 
     fn set_api_key(&mut self, api_key: Option<String>, cx: &mut Context<Self>) -> Task<Result<()>> {
@@ -98,11 +115,7 @@ impl State {
             cx,
         );
 
-        self.fetched_models.clear();
-        // Drop the event stream so it reconnects with the new key (re-fetch
-        // below restarts it).
-        self.model_event_task = None;
-        write_recover(&self.loading_progress).clear();
+        self.reset_discovery(cx);
         cx.spawn(async move |this, cx| {
             let result = task.await;
             this.update(cx, |this, cx| this.restart_fetch_models_task(cx))
@@ -115,16 +128,15 @@ impl State {
         let credentials_provider = self.credentials_provider.clone();
         let api_url = LlamaCppLanguageModelProvider::api_url(cx);
         let load_key_task = self.api_key_state.load_if_needed(
-            api_url,
+            api_url.clone(),
             |this| &mut this.api_key_state,
             credentials_provider,
             cx,
         );
 
-        if self.is_authenticated() {
+        if !self.fetched_models.is_empty() {
             return Task::ready(Ok(()));
         }
-
         cx.spawn(async move |this, cx| {
             match load_key_task.await {
                 Ok(()) | Err(AuthenticateError::CredentialsNotFound) => {}
@@ -132,7 +144,12 @@ impl State {
                     log::warn!("failed to load llama.cpp API key: {error}");
                 }
             }
-            let fetch_models_task = this.update(cx, |this, cx| this.start_fetch_models(cx))?;
+            let fetch_models_task = this.update(cx, |this, cx| {
+                if LlamaCppLanguageModelProvider::api_url(cx) != api_url {
+                    return Task::ready(Ok(()));
+                }
+                this.start_fetch_models(cx)
+            })?;
             match fetch_models_task.await {
                 Ok(()) => Ok(()),
                 Err(err) => {
@@ -242,7 +259,7 @@ impl State {
                 // self-correct as they load/unload. Start it once (events trigger
                 // re-discovery, not a re-spawn); single-model mode needs no stream.
                 if is_router {
-                    if this.model_event_task.is_none() {
+                    if !this.model_event_blocked && this.model_event_task.is_none() {
                         this.start_model_event_stream(cx);
                     }
                 } else {
@@ -265,13 +282,15 @@ impl State {
             .clone();
 
         self.model_event_task = Some(cx.spawn(async move |this, cx| {
+            let mut reconnect_delay = MODEL_EVENT_RECONNECT_INTERVAL;
             loop {
                 if this
-                    .update(cx, |_, cx| crate::ai_disabled(cx))
+                    .update(cx, |_, cx| crate::ai_disabled(cx) || !LlamaCppLanguageModelProvider::settings(cx).auto_discover)
                     .unwrap_or(true)
                 {
                     return;
                 }
+                let mut retry_after = None;
                 match stream_model_events(
                     http_client.as_ref(),
                     &api_url,
@@ -281,6 +300,7 @@ impl State {
                 .await
                 {
                     Ok(mut events) => {
+                        reconnect_delay = MODEL_EVENT_RECONNECT_INTERVAL;
                         while let Some(event) = events.next().await {
                             let Some(event) = event.log_err() else {
                                 continue;
@@ -323,21 +343,38 @@ impl State {
                             }
                         }
                     }
-                    // Endpoint missing (older build) or connection failed; retry after a backoff.
                     Err(error) => {
+                        if let Some(http_error) = error.downcast_ref::<ModelEventStreamHttpError>() {
+                            let status = http_error.status.as_u16();
+                            let unsupported = matches!(status, 404 | 405 | 501);
+                            if unsupported || matches!(status, 401 | 403) {
+                                if unsupported {
+                                    log::info!("llama.cpp model event stream unsupported by the configured endpoint (HTTP {status})");
+                                } else {
+                                    log::warn!("llama.cpp model event stream needs updated credentials (HTTP {status})");
+                                }
+                                this.update(cx, |this, _| {
+                                    this.model_event_blocked = true;
+                                    this.model_event_task = None;
+                                }).log_err();
+                                return;
+                            }
+                            retry_after = http_error.retry_after;
+                        }
                         log::warn!("llama.cpp model event stream unavailable: {error:#}");
                     }
                 }
 
                 cx.background_executor()
-                    .timer(MODEL_EVENT_RECONNECT_INTERVAL)
+                    .timer(reconnect_delay.max(retry_after.unwrap_or_default()))
                     .await;
+                reconnect_delay = (reconnect_delay * 2).min(Duration::from_secs(60));
             }
         }));
     }
 
     fn start_fetch_models(&mut self, cx: &mut Context<Self>) -> Task<Result<()>> {
-        if crate::ai_disabled(cx) {
+        if crate::ai_disabled(cx) || !LlamaCppLanguageModelProvider::settings(cx).auto_discover {
             self.fetch_model_task = None;
             self.model_event_task = None;
             return Task::ready(Ok(()));
@@ -512,32 +549,31 @@ impl LlamaCppLanguageModelProvider {
                     let mut last_disable_ai = crate::ai_disabled(cx);
                     move |this: &mut State, cx| {
                         let current_settings = LlamaCppLanguageModelProvider::settings(cx);
-                        let settings_changed = current_settings != &last_settings;
-                        if settings_changed {
+                        let disable_ai = crate::ai_disabled(cx);
+                        if current_settings != &last_settings || disable_ai != last_disable_ai {
                             let url_changed = last_settings.api_url != current_settings.api_url;
+                            let discovery_changed = url_changed
+                                || last_settings.custom_headers != current_settings.custom_headers
+                                || last_settings.auto_discover != current_settings.auto_discover
+                                || disable_ai != last_disable_ai;
                             last_settings = current_settings.clone();
-                            if url_changed {
-                                let credentials_provider = this.credentials_provider.clone();
-                                let api_url = Self::api_url(cx);
-                                this.api_key_state.handle_url_change(
-                                    api_url,
-                                    |this| &mut this.api_key_state,
-                                    credentials_provider,
-                                    cx,
-                                );
-                                this.fetched_models.clear();
-                                // Drop the event stream so it reconnects against
-                                // the new URL (re-auth below restarts it).
-                                this.model_event_task = None;
-                                write_recover(&this.loading_progress).clear();
+                            last_disable_ai = disable_ai;
+                            if discovery_changed {
+                                this.reset_discovery(cx);
+                            } else {
+                                let models =
+                                    compute_effective_models(&this.fetched_models, &last_settings);
+                                sync_capability_cells(&this.capability_cells, &models);
+                            }
+                            let has_manual_models = !last_settings.auto_discover
+                                && !last_settings.available_models.is_empty();
+                            if !disable_ai
+                                && (has_manual_models
+                                    || (discovery_changed && last_settings.auto_discover))
+                            {
                                 this.authenticate(cx).detach();
                             }
                             cx.notify();
-                        }
-                        let disable_ai = crate::ai_disabled(cx);
-                        if disable_ai != last_disable_ai {
-                            last_disable_ai = disable_ai;
-                            this.restart_fetch_models_task(cx);
                         }
                     }
                 })
@@ -549,6 +585,7 @@ impl LlamaCppLanguageModelProvider {
                     fetch_model_task: None,
                     last_fetch_models_error: None,
                     model_event_task: None,
+                    model_event_blocked: false,
                     capability_cells,
                     loading_progress,
                     api_key_state: ApiKeyState::new(Self::api_url(cx), (*API_KEY_ENV_VAR).clone()),
@@ -557,8 +594,14 @@ impl LlamaCppLanguageModelProvider {
             }),
         };
         // Discover eagerly so a running server is picked up without opening settings.
-        this.state
-            .update(cx, |state, cx| state.restart_fetch_models_task(cx));
+        this.state.update(cx, |state, cx| {
+            let settings = Self::settings(cx);
+            if settings.auto_discover {
+                state.restart_fetch_models_task(cx);
+            } else if !crate::ai_disabled(cx) && !settings.available_models.is_empty() {
+                state.authenticate(cx).detach();
+            }
+        });
         this
     }
 
@@ -747,7 +790,7 @@ impl LanguageModelProvider for LlamaCppLanguageModelProvider {
     }
 
     fn is_authenticated(&self, cx: &App) -> bool {
-        self.state.read(cx).is_authenticated()
+        self.state.read(cx).is_authenticated(cx)
     }
 
     fn authenticate(&self, cx: &mut App) -> Task<Result<(), AuthenticateError>> {
@@ -1167,6 +1210,7 @@ impl ConfigurationView {
         }
 
         self.state.update(cx, |state, cx| {
+            state.model_event_blocked = false;
             state.restart_fetch_models_task(cx);
         });
     }
@@ -1455,7 +1499,7 @@ impl ConfigurationView {
 
 impl Render for ConfigurationView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let is_authenticated = self.state.read(cx).is_authenticated();
+        let is_authenticated = self.state.read(cx).is_authenticated(cx);
 
         v_flex()
             .gap_2()
@@ -2264,7 +2308,236 @@ mod tests {
     }
 
     #[gpui::test]
+    async fn manual_model_works_without_background_discovery(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            let mut store = SettingsStore::test(cx);
+            store.update_user_settings(cx, |settings| {
+                let llama_cpp = settings
+                    .language_models
+                    .get_or_insert_default()
+                    .llama_cpp
+                    .get_or_insert_default();
+                llama_cpp.auto_discover = Some(false);
+                llama_cpp.available_models = Some(vec![]);
+            });
+            cx.set_global(store);
+        });
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let http_client = FakeHttpClient::create({
+            let requests = requests.clone();
+            move |request| {
+                requests.lock().push(request.uri().path().to_owned());
+                async move {
+                    Ok(http_client::Response::builder().status(200).body(http_client::AsyncBody::from(concat!(
+                        "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"manual model reply\"}}]}\n\n",
+                        "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+                        "data: [DONE]\n\n",
+                    )))?)
+                }
+            }
+        });
+        let provider = cx.update(|cx| {
+            LlamaCppLanguageModelProvider::new(
+                http_client,
+                Arc::new(FakeCredentialsProvider::default()),
+                cx,
+            )
+        });
+        cx.run_until_parked();
+        assert!(requests.lock().is_empty());
+
+        cx.update_global::<SettingsStore, _>(|store, cx| {
+            store.update_user_settings(cx, |settings| {
+                settings
+                    .language_models
+                    .get_or_insert_default()
+                    .llama_cpp
+                    .get_or_insert_default()
+                    .available_models = Some(vec![AvailableModel {
+                    name: "manual".into(),
+                    display_name: None,
+                    max_tokens: 8192,
+                    supports_tools: Some(false),
+                    supports_images: None,
+                    supports_thinking: None,
+                }]);
+            });
+        });
+        cx.run_until_parked();
+        let model = cx.update(|cx| {
+            assert!(provider.is_authenticated(cx));
+            provider.provided_models(cx).pop().expect("manual model")
+        });
+        assert_eq!(model.max_token_count(), 8192);
+        let events = provider
+            .stream_completion(&model, LanguageModelRequest::default(), &cx.to_async())
+            .await
+            .unwrap();
+        assert!(events.collect::<Vec<_>>().await.into_iter().any(|event| matches!(event,
+            Ok(language_model::LanguageModelCompletionEvent::Text(text)) if text == "manual model reply"
+        )));
+        assert_eq!(requests.lock().as_slice(), ["/v1/chat/completions"]);
+    }
+
+    #[gpui::test]
+    async fn unsupported_model_events_are_cached_until_endpoint_changes(cx: &mut TestAppContext) {
+        for status in [404, 405, 501] {
+            cx.update(|cx| {
+                let store = SettingsStore::test(cx);
+                cx.set_global(store);
+            });
+            let requests = Arc::new(Mutex::new(Vec::new()));
+            let http_client = FakeHttpClient::create({
+                let requests = requests.clone();
+                move |request| {
+                    let host = request.uri().host().unwrap_or_default().to_owned();
+                    let path = request.uri().path();
+                    let (code, body) = match path {
+                        "/v1/models" => (
+                            200,
+                            r#"{"data":[{"id":"router","status":{"value":"unloaded"}}]}"#,
+                        ),
+                        "/models/sse" => {
+                            requests.lock().push(host.clone());
+                            (
+                                if host == "new-endpoint.test" {
+                                    200
+                                } else {
+                                    status
+                                },
+                                "",
+                            )
+                        }
+                        _ => (500, ""),
+                    };
+                    async move {
+                        Ok(http_client::Response::builder()
+                            .status(code)
+                            .body(http_client::AsyncBody::from(body))?)
+                    }
+                }
+            });
+            let provider = cx.update(|cx| {
+                LlamaCppLanguageModelProvider::new(
+                    http_client,
+                    Arc::new(FakeCredentialsProvider::default()),
+                    cx,
+                )
+            });
+            cx.run_until_parked();
+            cx.executor().advance_clock(Duration::from_secs(60));
+            cx.run_until_parked();
+            assert_eq!(requests.lock().len(), 1);
+            cx.update(|cx| {
+                assert!(provider.state.read(cx).model_event_blocked);
+                assert!(provider.state.read(cx).model_event_task.is_none());
+                assert_eq!(provider.provided_models(cx).len(), 1);
+                provider.refresh_models(cx);
+            });
+            cx.run_until_parked();
+            assert_eq!(requests.lock().len(), 1);
+            cx.update_global::<SettingsStore, _>(|store, cx| {
+                store.update_user_settings(cx, |settings| {
+                    settings
+                        .language_models
+                        .get_or_insert_default()
+                        .llama_cpp
+                        .get_or_insert_default()
+                        .api_url = Some("http://new-endpoint.test".into());
+                });
+            });
+            cx.run_until_parked();
+            assert_eq!(
+                requests.lock().last().map(String::as_str),
+                Some("new-endpoint.test")
+            );
+            assert!(
+                !provider
+                    .state
+                    .read_with(cx, |state, _| state.model_event_blocked)
+            );
+        }
+    }
+
+    #[gpui::test]
+    async fn temporary_model_event_error_retries_and_disabling_discovery_cancels_reconnect(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(|cx| {
+            let store = SettingsStore::test(cx);
+            cx.set_global(store);
+        });
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let http_client = FakeHttpClient::create({
+            let attempts = attempts.clone();
+            move |request| {
+                let attempts = attempts.clone();
+                async move {
+                    let (status, body) = match request.uri().path() {
+                        "/v1/models" => (
+                            200,
+                            r#"{"data":[{"id":"router","status":{"value":"unloaded"}}]}"#,
+                        ),
+                        "/models/sse" if attempts.fetch_add(1, Ordering::SeqCst) == 0 => (503, ""),
+                        "/models/sse" => (200, ""),
+                        path => anyhow::bail!("unexpected request: {path}"),
+                    };
+                    Ok(http_client::Response::builder()
+                        .status(status)
+                        .header("Retry-After", "11")
+                        .body(http_client::AsyncBody::from(body))?)
+                }
+            }
+        });
+        let provider = cx.update(|cx| {
+            LlamaCppLanguageModelProvider::new(
+                http_client,
+                Arc::new(FakeCredentialsProvider::default()),
+                cx,
+            )
+        });
+        cx.run_until_parked();
+        cx.executor().advance_clock(Duration::from_secs(10));
+        cx.run_until_parked();
+        assert_eq!(attempts.load(Ordering::SeqCst), 1);
+        cx.executor().advance_clock(Duration::from_secs(1));
+        cx.run_until_parked();
+        assert_eq!(attempts.load(Ordering::SeqCst), 2);
+        cx.update_global::<SettingsStore, _>(|store, cx| {
+            store.update_user_settings(cx, |settings| {
+                settings
+                    .language_models
+                    .get_or_insert_default()
+                    .llama_cpp
+                    .get_or_insert_default()
+                    .auto_discover = Some(false);
+            });
+        });
+        cx.run_until_parked();
+        cx.executor().advance_clock(Duration::from_secs(60));
+        cx.run_until_parked();
+        assert_eq!(attempts.load(Ordering::SeqCst), 2);
+        assert!(
+            provider
+                .state
+                .read_with(cx, |state, _| state.model_event_task.is_none())
+        );
+    }
+
+    #[gpui::test]
     async fn disables_model_event_stream_when_ai_is_disabled(cx: &mut TestAppContext) {
+        assert_model_events_follow_discovery_settings(cx, true).await;
+    }
+
+    #[gpui::test]
+    async fn disables_model_event_stream_when_discovery_is_disabled(cx: &mut TestAppContext) {
+        assert_model_events_follow_discovery_settings(cx, false).await;
+    }
+
+    async fn assert_model_events_follow_discovery_settings(
+        cx: &mut TestAppContext,
+        toggle_project_ai: bool,
+    ) {
         cx.update(|cx| {
             let store = SettingsStore::test(cx);
             cx.set_global(store);
@@ -2319,21 +2592,30 @@ mod tests {
         );
         assert_eq!(model_event_request_count.load(Ordering::SeqCst), 1);
 
-        cx.update_global::<SettingsStore, _>(|store, cx| {
-            store.update_user_settings(cx, |settings| {
-                settings.project.disable_ai = Some(true.into());
+        let set_enabled = |cx: &mut TestAppContext, enabled: bool| {
+            cx.update_global::<SettingsStore, _>(|store, cx| {
+                store.update_user_settings(cx, |settings| {
+                    if toggle_project_ai {
+                        settings.project.disable_ai = Some((!enabled).into());
+                    } else {
+                        settings
+                            .language_models
+                            .get_or_insert_default()
+                            .llama_cpp
+                            .get_or_insert_default()
+                            .auto_discover = Some(enabled);
+                    }
+                });
             });
-        });
+        };
+        set_enabled(cx, false);
         cx.run_until_parked();
         release_event_stream.send(()).ok();
         cx.run_until_parked();
         assert_eq!(model_event_request_count.load(Ordering::SeqCst), 1);
 
-        cx.update_global::<SettingsStore, _>(|store, cx| {
-            store.update_user_settings(cx, |settings| {
-                settings.project.disable_ai = Some(false.into());
-            });
-        });
+        assert!(cx.read(|cx| provider.state.read(cx).model_event_task.is_none()));
+        set_enabled(cx, true);
         cx.run_until_parked();
         assert_eq!(model_event_request_count.load(Ordering::SeqCst), 2);
     }

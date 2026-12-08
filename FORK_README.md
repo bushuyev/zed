@@ -20,13 +20,13 @@ Press `?` in the Project Panel to filter file and directory names across visible
 Open the **three-way merge editor** from the Git Panel or Project Diff to compare Ours and Theirs with an editable Result. The panes scroll together, and **Show Base** displays the common ancestor. Resolve conflicts region by region, combine compatible line and token changes automatically, or edit the result in Vim mode. Undo and redo also restore conflict resolution state.
 
 **Mark as Resolved** saves and stages the file. After the last conflict is staged, Zed offers to continue the merge, rebase, cherry-pick, or revert in the trusted local repository. The Git Panel keeps **Continue** available after the merge editor closes, and Git can open its commit message in Zed for editing. See [Three-way merge editor](docs/src/git.md#three-way-merge-editor).
-
-
 The Agent counts pending llama.cpp requests before inference, reserves room for generation, and can compact and resume after context exhaustion. It uses the same local model for normal reasoning and non-reasoning summaries. See [Preflight and recovery for llama.cpp](docs/src/ai/agent-settings.md#llama-cpp-context-recovery).
 
-The Agent also resumes the current turn after detectable malformed tool calls, generation limits, and temporary provider or stream failures. It keeps completed tool results, applies bounded and cancellable retries, and uses the existing context preflight before continuing. See [Automatic recovery](docs/src/ai/agent-settings.md#automatic-recovery).
+The Agent resumes the current turn after detectable malformed tool calls, generation limits, and temporary provider or stream failures. A turn starts with ten recovery credits and earns back one credit for every three productive generations. Three consecutive attempts without committed progress stop recovery by default. Productive turns can recover more than ten times, and an explicitly configured `max_total_attempts` still applies. Completed tool results and file edits survive retries. See [Automatic recovery](docs/src/ai/agent-settings.md#automatic-recovery).
 
-The Agent detects recognizable tool-call markup in reasoning-only replies. It discards the failed generation and retries from the committed conversation, preserving successful compaction and any earlier tool results. See [Automatic recovery](docs/src/ai/agent-settings.md#automatic-recovery).
+The Agent detects recognizable tool-call markup in reasoning-only replies and retries from the committed conversation. The first retry keeps the original request parameters, the second adds a request-local corrective instruction, and an optional third retry can disable thinking for that request. Successful compaction and earlier tool results remain in place. See [Automatic recovery](docs/src/ai/agent-settings.md#automatic-recovery).
+
+The llama.cpp provider stops background discovery when `auto_discover` is disabled and continues to offer manually configured models. With discovery enabled, endpoints that lack `/models/sse` stay usable without repeated event-stream reconnects. See [Preflight and recovery for llama.cpp](docs/src/ai/agent-settings.md#llama-cpp-context-recovery).
 
 Managed context compaction adapts the handoff length, generation allowance, and history size when a summary fails. It validates the replacement before saving it and can briefly continue after failed proactive compaction when an exact count confirms the request and capped generation fit. See [Preflight and recovery for llama.cpp](docs/src/ai/agent-settings.md#llama-cpp-context-recovery).
 

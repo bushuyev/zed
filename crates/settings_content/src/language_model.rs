@@ -333,7 +333,8 @@ pub struct LmStudioAvailableModel {
 #[derive(Default, Clone, Debug, Serialize, Deserialize, PartialEq, JsonSchema, MergeFrom)]
 pub struct LlamaCppSettingsContent {
     pub api_url: Option<String>,
-    /// Whether to automatically discover models served by the llama.cpp server.
+    /// Whether to discover llama.cpp models and listen for model events in the background.
+    /// Manually configured models remain available when this is disabled.
     /// Defaults to true.
     pub auto_discover: Option<bool>,
     pub available_models: Option<Vec<LlamaCppAvailableModel>>,
