@@ -61,7 +61,7 @@ use language_model::{
 };
 use project::{Project, trusted_worktrees::TrustedWorktrees};
 use prompt_store::ProjectContext;
-use recovery::{FailureKind, RecoveryState, ends_in_tool_markup};
+use recovery::{FailureKind, RecoveryState, ends_in_tool_markup, reasoning_contains_tool_markup};
 use schemars::{JsonSchema, Schema};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -933,6 +933,8 @@ pub struct AvailableModel {
 #[derive(Debug)]
 pub enum ThreadEvent {
     UserMessage(UserMessage),
+    GenerationStarted(acp_v2::MessageId),
+    GenerationDiscarded,
     AgentText(String),
     AgentThinking(String),
     ToolCallUpdate(acp_thread::ToolCallUpdate),
@@ -943,6 +945,7 @@ pub enum ThreadEvent {
     },
     Elicitation(ElicitationRequest),
     Retry(acp_thread::RetryStatus),
+    RetryCompleted,
     ContextCompaction(acp_thread::ContextCompaction),
     ContextCompactionUpdate(acp_thread::ContextCompactionUpdate),
     Stop(acp_v2::StopReason),
@@ -2010,7 +2013,7 @@ impl Thread {
         let initial_project_snapshot = self.initial_project_snapshot.clone();
         let mut thread = DbThread {
             title: self.title().unwrap_or_default(),
-            messages: self.messages.clone(),
+            messages: self.messages[..self.persisted_message_count()].to_vec(),
             updated_at: self.updated_at,
             detailed_summary: self.summary.clone(),
             initial_project_snapshot: None,
@@ -2043,13 +2046,34 @@ impl Thread {
         })
     }
 
+    fn persisted_message_count(&self) -> usize {
+        let Some(start) = self
+            .running_turn
+            .as_ref()
+            .and_then(|turn| turn.provisional_message_start)
+        else {
+            return self.messages.len();
+        };
+        // A provider can flush multiple assistant messages during one stream.
+        // Keep reasoning-only fragments provisional until the generation ends.
+        if self.messages.get(start..).is_some_and(|messages| {
+            messages
+                .iter()
+                .all(|message| matches!(message.as_ref(), Message::Agent(_)))
+        }) {
+            start
+        } else {
+            self.messages.len()
+        }
+    }
+
     pub(crate) fn is_streaming_message(&self) -> bool {
         self.pending_message.is_some()
     }
 
     pub(crate) fn streaming_save_key(&self) -> StreamingSaveKey {
         StreamingSaveKey {
-            message_count: self.messages.len(),
+            message_count: self.persisted_message_count(),
             retained_history_revision: self.retained_history_revision,
             title: self.title.clone(),
             summary: self.summary.clone(),
@@ -3118,8 +3142,12 @@ impl Thread {
                 // Check if we were cancelled - if so, cancel() already took running_turn
                 // and we shouldn't touch it (it might be a NEW turn now)
                 let was_cancelled = *cancellation_rx.borrow();
-                if was_cancelled {
-                    log::debug!("Turn was cancelled, skipping cleanup");
+                if was_cancelled
+                    || !this
+                        .read_with(cx, |this, _| this.prompt_id == prompt_id)
+                        .is_ok_and(|owns_turn| owns_turn)
+                {
+                    log::debug!("Turn no longer owns the pending response, skipping cleanup");
                     return;
                 }
 
@@ -3187,6 +3215,7 @@ impl Thread {
         let mut force_compaction = false;
         let mut exhausted_input = None;
         let mut made_compaction_progress = false;
+        let mut generation = 0u32;
 
         // Set when a refusal fallback occurs so subsequent iterations use the fallback model.
         let mut refusal_fallback_model: Option<LanguageModel> = None;
@@ -3195,15 +3224,25 @@ impl Thread {
                 return Ok(());
             }
             let recovery_settings = cx.update(|cx| AgentSettings::get_global(cx).auto_recover);
-            let compaction_result = Self::perform_compaction_if_needed(
-                this,
-                event_stream,
-                cancellation_rx.clone(),
-                &mut recovery,
-                &mut summary_requests,
-                cx,
-            )
-            .await;
+            let retrying_reasoning = matches!(
+                recovery.continuation,
+                Some((FailureKind::MalformedReasoningOnly, _))
+            );
+            // With unchanged history the previous reasoning usage cannot tell
+            // us that the retry needs compaction. Request preflight still runs.
+            let compaction_result = if retrying_reasoning {
+                Ok(ControlFlow::Continue(()))
+            } else {
+                Self::perform_compaction_if_needed(
+                    this,
+                    event_stream,
+                    cancellation_rx.clone(),
+                    &mut recovery,
+                    &mut summary_requests,
+                    cx,
+                )
+                .await
+            };
             if Self::retry_compaction_failure(
                 this,
                 event_stream,
@@ -3352,7 +3391,7 @@ impl Thread {
                         && count.tokens <= budget.hard_input;
                     let cooling_down = can_defer
                         && deferred_compaction.is_some_and(|(previous, remaining)| {
-                            remaining > 0
+                            (remaining > 0 || retrying_reasoning)
                                 && count.tokens.saturating_sub(previous)
                                     < (budget.capacity / 64).max(1024)
                         });
@@ -3594,9 +3633,24 @@ impl Thread {
                     this.set_pending_context_size(count, budget, cx)
                 })?;
             }
-            this.update(cx, |this, _| {
-                this.current_request_token_usage = TokenUsage::default()
-            })?;
+            let Some((committed_messages, history_revision)) = this.update(cx, |this, _| {
+                if &this.prompt_id != prompt_id || *cancellation_rx.borrow() {
+                    return None;
+                }
+                if let Some(turn) = this.running_turn.as_mut() {
+                    turn.provisional_message_start = Some(this.messages.len());
+                }
+                this.current_request_token_usage = TokenUsage::default();
+                Some((this.messages.len(), this.retained_history_revision))
+            })?
+            else {
+                return Ok(());
+            };
+            generation = generation.saturating_add(1);
+            let generation_started = Instant::now();
+            event_stream.send_generation_started(acp_v2::MessageId::new(format!(
+                "{prompt_id}:{generation}"
+            )));
             let output_limit = request.effective_max_output_tokens(model.max_output_tokens());
 
             telemetry::event!(
@@ -3634,6 +3688,8 @@ impl Thread {
             let mut stop_reason = None;
             let mut malformed_tool_call = false;
             let mut unknown_tool = false;
+            let mut saw_tool_event = false;
+            let mut flushed_generation_messages = 0usize;
             let mut tool_inputs = HashMap::<LanguageModelToolUseId, (Arc<str>, bool)>::default();
             let mut usage_after_stop = false;
             let mut final_usage_timeout = futures::future::Fuse::terminated();
@@ -3697,6 +3753,9 @@ impl Thread {
 
                 // Process the batch in a single update
                 let batch_result = this.update(cx, |this, cx| {
+                    if &this.prompt_id != prompt_id {
+                        return None;
+                    }
                     let mut batch_tool_results = Vec::new();
                     let mut batch_error = None;
 
@@ -3709,9 +3768,21 @@ impl Thread {
                         }
                         match event {
                             Ok(event) => {
+                                if let Some(turn) = this.running_turn.as_mut()
+                                    && turn.provisional_message_start.is_some()
+                                    && (matches!(&event, LanguageModelCompletionEvent::Text(text) if !text.trim().is_empty())
+                                        || matches!(&event, LanguageModelCompletionEvent::ToolUse(_)
+                                            | LanguageModelCompletionEvent::ToolUseJsonParseError { .. }
+                                            | LanguageModelCompletionEvent::MalformedToolCall))
+                                {
+                                    turn.provisional_message_start = None;
+                                }
                                 match &event {
-                                    LanguageModelCompletionEvent::StartMessage { .. } if has_tools => {
-                                        malformed_tool_call |= this.quarantine_tool_markup();
+                                    LanguageModelCompletionEvent::StartMessage { .. } => {
+                                        malformed_tool_call |= has_tools && this.quarantine_tool_markup(false);
+                                        if this.pending_message.as_ref().is_some_and(|message| !message.content.is_empty()) {
+                                            flushed_generation_messages += 1;
+                                        }
                                     }
                                     LanguageModelCompletionEvent::Stop(reason) => {
                                         stop_reason = Some(reason.clone());
@@ -3722,10 +3793,12 @@ impl Thread {
                                         }
                                     }
                                     LanguageModelCompletionEvent::MalformedToolCall => {
+                                        saw_tool_event = true;
                                         malformed_tool_call = true;
                                         continue;
                                     }
                                     LanguageModelCompletionEvent::ToolUse(call) => {
+                                        saw_tool_event = true;
                                         if !Self::accept_tool_fragment(
                                             &mut tool_inputs, &call.id, &call.name, call.is_input_complete,
                                         ) {
@@ -3753,6 +3826,7 @@ impl Thread {
                                         }
                                     }
                                     LanguageModelCompletionEvent::ToolUseJsonParseError { id, tool_name, .. } => {
+                                        saw_tool_event = true;
                                         malformed_tool_call = true;
                                         if !Self::accept_tool_fragment(&mut tool_inputs, id, tool_name, true) {
                                             continue;
@@ -3782,8 +3856,11 @@ impl Thread {
                     }
 
                     cx.notify();
-                    (batch_tool_results, batch_error)
+                    Some((batch_tool_results, batch_error))
                 })?;
+                let Some(batch_result) = batch_result else {
+                    return Ok(());
+                };
 
                 tool_results.extend(batch_result.0);
                 if usage_after_stop {
@@ -3924,12 +4001,52 @@ impl Thread {
                 malformed_tool_call |= tool_inputs.values().any(|(_, complete)| !complete)
                     || (matches!(stop_reason, Some(StopReason::ToolUse)) && tool_inputs.is_empty());
             }
-            this.update(cx, |this, cx| {
-                if &this.prompt_id == prompt_id {
-                    malformed_tool_call |= has_tools && this.quarantine_tool_markup();
-                    this.flush_pending_message(cx);
+            let normal_stop = matches!(stop_reason, Some(StopReason::EndTurn)) && error.is_none();
+            let reasoning_recovery = this.update(cx, |this, cx| {
+                if &this.prompt_id != prompt_id {
+                    return ControlFlow::Break(());
                 }
+                if let Some(turn) = this.running_turn.as_mut() {
+                    turn.provisional_message_start = None;
+                }
+                if normal_stop && end_turn && !saw_tool_event && !malformed_tool_call
+                    && this.messages.len() == committed_messages + flushed_generation_messages
+                    && let Some(evidence) = this.response_without_answer(committed_messages)
+                {
+                    if evidence.tool_markup || retrying_reasoning {
+                        let same_checkpoint = history_revision == this.retained_history_revision
+                            && this.model() == Some(&model);
+                        let usage = this.current_request_token_usage;
+                        let compacted_context =
+                            latest_compaction_message_ix_before(&this.messages, committed_messages).is_some();
+                        log::warn!(target: "agent_recovery",
+                            "thread={} prompt={prompt_id} generation={generation} provider={provider_name} model={} failure=MalformedReasoningOnly finish=EndTurn reasoning_bytes={} assistant_bytes={} structured_tool_calls=0 tool_calls_dispatched=false suspected_tool_markup={} compacted_context={compacted_context} input={} capacity={:?} output={} elapsed_ms={}",
+                            this.id, model.telemetry_id(), evidence.reasoning_bytes, evidence.assistant_bytes, evidence.tool_markup,
+                            input_count.map_or(total_input_tokens(usage), |count| count.tokens),
+                            budget.as_ref().map(|budget| budget.capacity), usage.output_tokens, generation_started.elapsed().as_millis(),
+                        );
+                        // StartMessage may have flushed part of this generation.
+                        // Roll back only its reasoning/whitespace, with no tool state.
+                        this.messages.truncate(committed_messages);
+                        this.pending_message.take();
+                        cx.notify();
+                        event_stream.send_generation_discarded();
+                        return ControlFlow::Continue(Some(same_checkpoint));
+                    }
+                    log::debug!(target: "agent_recovery",
+                        "prompt={prompt_id} generation={generation} provider={provider_name} outcome={} reasoning_bytes={} assistant_bytes={}",
+                        if evidence.reasoning_bytes > 0 { "reasoning_only_unverified" } else { "empty_response" },
+                        evidence.reasoning_bytes, evidence.assistant_bytes,
+                    );
+                }
+                let interrupted = error.is_some() || !matches!(stop_reason, Some(StopReason::EndTurn | StopReason::ToolUse));
+                malformed_tool_call |= has_tools && this.quarantine_tool_markup(interrupted);
+                this.flush_pending_message(cx);
+                ControlFlow::Continue(None)
             })?;
+            let ControlFlow::Continue(reasoning_recovery) = reasoning_recovery else {
+                return Ok(());
+            };
 
             if cancelled || *cancellation_rx.borrow() {
                 log::debug!(target: "agent_recovery", "Turn cancelled by user prompt={prompt_id}");
@@ -4013,6 +4130,8 @@ impl Thread {
                 Some(FailureKind::GenerationLimit)
             } else if let Some(error) = &error {
                 FailureKind::from_provider_error(error)
+            } else if reasoning_recovery.is_some() {
+                Some(FailureKind::MalformedReasoningOnly)
             } else if malformed_tool_call {
                 Some(FailureKind::MalformedToolCall)
             } else if unknown_tool {
@@ -4064,7 +4183,22 @@ impl Thread {
                 }
                 recovery.continuation = Some((kind, recovery.consecutive));
             } else if let Some(kind) = failure {
-                if !recovery.begin(kind, recovery_settings)? {
+                if reasoning_recovery == Some(false) {
+                    log::warn!(target: "agent_recovery", "prompt={prompt_id} generation={generation} failure={kind:?} recovery=skipped_checkpoint_changed");
+                    anyhow::bail!(
+                        "{}. The thread changed during generation. Completed work is preserved. Use Retry Generation to resume this thread.",
+                        kind.description()
+                    );
+                }
+                let should_retry = recovery.begin(kind, recovery_settings).inspect_err(|_| {
+                    if kind == FailureKind::MalformedReasoningOnly {
+                        log::warn!(target: "agent_recovery", "prompt={prompt_id} generation={generation} failure={kind:?} recovery=exhausted retry={} total={}", recovery.attempt(kind), recovery.total);
+                    }
+                })?;
+                if !should_retry {
+                    if kind == FailureKind::MalformedReasoningOnly {
+                        log::warn!(target: "agent_recovery", "prompt={prompt_id} generation={generation} failure={kind:?} recovery=disabled");
+                    }
                     if stopped_at_length {
                         return Err(CompletionError::MaxTokens.into());
                     }
@@ -4076,8 +4210,8 @@ impl Thread {
                 log::info!(target: "agent_recovery",
                     "prompt={prompt_id} provider={provider_name} model={} failure={kind:?} finish={stop_reason:?} malformed_tool_call={malformed_tool_call} input={} output={} retry={} total={} strategy=continue",
                     model.telemetry_id(), total_input_tokens(usage), usage.output_tokens,
-                    recovery.consecutive, recovery.total);
-                recovery.continuation = Some((kind, recovery.consecutive));
+                    recovery.attempt(kind), recovery.total);
+                recovery.continuation = Some((kind, recovery.attempt(kind)));
                 if recovery_settings.notify_on_recovery {
                     event_stream.send_retry(recovery.retry_status(
                         kind,
@@ -4085,9 +4219,18 @@ impl Thread {
                         Duration::ZERO,
                     ));
                 }
+                if kind == FailureKind::MalformedReasoningOnly {
+                    continue;
+                }
             } else {
-                if let Some((kind, _)) = recovery.continuation.take() {
-                    log::info!(target: "agent_recovery", "prompt={prompt_id} provider={provider_name} recovered={kind:?} total={}", recovery.total);
+                if let Some((kind, attempt)) = recovery.continuation.take() {
+                    if kind == FailureKind::MalformedReasoningOnly {
+                        event_stream.send_retry_completed();
+                    }
+                    log::info!(target: "agent_recovery",
+                        "prompt={prompt_id} generation={generation} provider={provider_name} recovered={kind:?} retry={attempt} structured_tool_calls={} total={}",
+                        tool_inputs.len(), recovery.total,
+                    );
                 }
                 this.update(cx, |this, cx| {
                     if this.title.is_none()
@@ -4238,16 +4381,58 @@ impl Thread {
         true
     }
 
-    fn quarantine_tool_markup(&mut self) -> bool {
+    fn response_without_answer(&self, first_message: usize) -> Option<ResponseEvidence> {
+        let messages = self.messages.get(first_message..)?;
+        if messages
+            .iter()
+            .any(|message| message.as_agent_message().is_none())
+        {
+            return None;
+        }
+        let assistant_messages = messages
+            .iter()
+            .filter_map(|message| message.as_agent_message())
+            .chain(self.pending_message.as_ref());
+        let mut evidence = ResponseEvidence::default();
+        for message in assistant_messages.clone() {
+            if !message.tool_results.is_empty() {
+                return None;
+            }
+            for content in &message.content {
+                match content {
+                    AgentMessageContent::Text(text) if text.trim().is_empty() => {
+                        evidence.assistant_bytes += text.len();
+                    }
+                    AgentMessageContent::Text(_) | AgentMessageContent::ToolUse(_) => return None,
+                    AgentMessageContent::Thinking { text, .. }
+                    | AgentMessageContent::RedactedThinking(text) => {
+                        evidence.reasoning_bytes += text.len()
+                    }
+                }
+            }
+        }
+        evidence.tool_markup = evidence.reasoning_bytes > 0
+            && assistant_messages
+                .flat_map(|message| &message.content)
+                .any(|content| {
+                    matches!(content, AgentMessageContent::Thinking { text, .. }
+                    if reasoning_contains_tool_markup(text, |name| self.tool(name).is_some()))
+                });
+        Some(evidence)
+    }
+
+    fn quarantine_tool_markup(&mut self, include_thinking: bool) -> bool {
         let Some(message) = self.pending_message.as_ref() else {
             return false;
         };
         let leaked = message.content.iter().any(|content| match content {
-            AgentMessageContent::Text(text)
-            | AgentMessageContent::Thinking {
+            AgentMessageContent::Text(text) => {
+                ends_in_tool_markup(text, |name| self.tool(name).is_some())
+            }
+            AgentMessageContent::Thinking {
                 text,
                 signature: None,
-            } => ends_in_tool_markup(text, |name| self.tool(name).is_some()),
+            } if include_thinking => ends_in_tool_markup(text, |name| self.tool(name).is_some()),
             _ => false,
         });
         if leaked && let Some(message) = self.pending_message.as_mut() {
@@ -6909,8 +7094,16 @@ enum CompactionInsertion {
     Manual { marker_id: ClientUserMessageId },
 }
 
+#[derive(Default)]
+struct ResponseEvidence {
+    reasoning_bytes: usize,
+    assistant_bytes: usize,
+    tool_markup: bool,
+}
+
 struct RunningTurn {
     prompt_id: PromptId,
+    provisional_message_start: Option<usize>,
     /// Holds the task that handles agent interaction until the end of the turn.
     /// Survives across multiple requests as the model performs tool calls and
     /// we run tools, report their results.
@@ -6939,6 +7132,7 @@ impl RunningTurn {
     ) -> Self {
         Self {
             prompt_id,
+            provisional_message_start: None,
             _task: task,
             event_stream,
             tools,
@@ -7549,6 +7743,18 @@ impl ThreadEventStream {
             .ok();
     }
 
+    fn send_generation_started(&self, id: acp_v2::MessageId) {
+        self.sender
+            .unbounded_send(Ok(ThreadEvent::GenerationStarted(id)))
+            .ok();
+    }
+
+    fn send_generation_discarded(&self) {
+        self.sender
+            .unbounded_send(Ok(ThreadEvent::GenerationDiscarded))
+            .ok();
+    }
+
     fn send_thinking(&self, text: &str) {
         self.sender
             .unbounded_send(Ok(ThreadEvent::AgentThinking(text.to_string())))
@@ -7613,6 +7819,12 @@ impl ThreadEventStream {
     fn send_retry(&self, status: acp_thread::RetryStatus) {
         self.sender
             .unbounded_send(Ok(ThreadEvent::Retry(status)))
+            .ok();
+    }
+
+    fn send_retry_completed(&self) {
+        self.sender
+            .unbounded_send(Ok(ThreadEvent::RetryCompleted))
             .ok();
     }
 
@@ -10247,6 +10459,92 @@ mod tests {
         );
         fake.end_last(&model);
         cx.run_until_parked();
+    }
+
+    #[gpui::test]
+    async fn test_reasoning_only_recovery_shares_the_context_recovery_budget(
+        cx: &mut TestAppContext,
+    ) {
+        let (thread, _stream, fake) = setup_thread_for_test(cx).await;
+        let model = configure_preflight_for_test(&thread, &fake, cx);
+        cx.update(|cx| {
+            let mut settings = AgentSettings::get_global(cx).clone();
+            settings.auto_recover.max_total_attempts = 2;
+            AgentSettings::override_global(settings, cx);
+        });
+        let events = start_adaptive_compaction(
+            &thread,
+            &fake,
+            &[25_000, 25_000, 18_618, 18_000],
+            16_384,
+            4,
+            false,
+            cx,
+        );
+        let complete_with_markup = || {
+            fake.send_last_event(
+                &model,
+                LanguageModelCompletionEvent::Thinking {
+                    text:
+                        "Check current state.<tool_call><function=read_file></function></tool_call>"
+                            .into(),
+                    signature: None,
+                },
+            );
+            fake.send_last_event(
+                &model,
+                LanguageModelCompletionEvent::Stop(StopReason::EndTurn),
+            );
+            fake.end_last(&model);
+        };
+
+        complete_with_markup();
+        cx.run_until_parked();
+        assert_eq!(
+            last_pending_intent(&fake),
+            Some(CompletionIntent::UserPrompt)
+        );
+        fake.send_last_event(
+            &model,
+            LanguageModelCompletionEvent::Stop(StopReason::MaxTokens),
+        );
+        fake.send_last_event(
+            &model,
+            LanguageModelCompletionEvent::UsageUpdate(TokenUsage {
+                input_tokens: 94_427,
+                output_tokens: 3_874,
+                ..Default::default()
+            }),
+        );
+        fake.end_last(&model);
+        cx.run_until_parked();
+        finish_compaction(&fake, &model, "Keep the confirmed first step", cx);
+        let request = fake.pending_completions().pop().unwrap();
+        assert!(request.messages.iter().any(|message| {
+            message
+                .string_contents()
+                .contains("Keep the confirmed first step")
+        }));
+        assert!(
+            !request
+                .messages
+                .iter()
+                .any(|message| message.string_contents().contains("<tool_call>"))
+        );
+        complete_with_markup();
+        cx.run_until_parked();
+        assert!(fake.pending_completions().is_empty());
+        assert!(events.collect::<Vec<_>>().await.into_iter().any(|event| {
+            event.is_err_and(|error| error.to_string().contains("2 total attempts"))
+        }));
+        thread.read_with(cx, |thread, _| {
+            assert!(
+                thread
+                    .to_markdown()
+                    .contains("Keep the confirmed first step")
+            );
+            assert!(!thread.to_markdown().contains("<tool_call>"));
+        });
     }
 
     #[gpui::test]

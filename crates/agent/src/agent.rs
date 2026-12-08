@@ -2804,12 +2804,14 @@ impl NativeAgentConnection {
         cx: &App,
     ) -> Task<Result<acp_v2::StopReason>> {
         cx.spawn(async move |cx| {
+            let mut generation = None;
             // Handle response stream and forward to session.acp_thread
             while let Some(result) = events.next().await {
                 match result {
                     Ok(event) => {
                         log::trace!("Received completion event: {:?}", event);
 
+                        let is_thought = matches!(&event, ThreadEvent::AgentThinking(_));
                         match event {
                             ThreadEvent::UserMessage(message) => {
                                 let content = message.content.iter().cloned()
@@ -2819,14 +2821,21 @@ impl NativeAgentConnection {
                                     thread.upsert_local_user_message(message.id, content, cx)
                                 })??;
                             }
-                            ThreadEvent::AgentText(text) => {
-                                acp_thread.update(cx, |thread, cx| {
-                                    thread.push_assistant_content_block(text.into(), false, cx)
-                                })?;
+                            ThreadEvent::GenerationStarted(id) => generation = Some(id),
+                            ThreadEvent::GenerationDiscarded => {
+                                if let Some(id) = generation.take() {
+                                    acp_thread.update(cx, |thread, cx| {
+                                        thread.discard_native_generation(&id, cx);
+                                    })?;
+                                }
                             }
-                            ThreadEvent::AgentThinking(text) => {
+                            ThreadEvent::AgentText(text) | ThreadEvent::AgentThinking(text) => {
                                 acp_thread.update(cx, |thread, cx| {
-                                    thread.push_assistant_content_block(text.into(), true, cx)
+                                    if let Some(id) = &generation {
+                                        thread.push_native_generation_chunk(id.clone(), text.into(), is_thought, cx);
+                                    } else {
+                                        thread.push_assistant_content_block(text.into(), is_thought, cx);
+                                    }
                                 })?;
                             }
                             ThreadEvent::ToolCallAuthorization(ToolCallAuthorization {
@@ -2932,6 +2941,9 @@ impl NativeAgentConnection {
                                 acp_thread.update(cx, |thread, cx| {
                                     thread.update_retry_status(status, cx)
                                 })?;
+                            }
+                            ThreadEvent::RetryCompleted => {
+                                acp_thread.update(cx, |thread, cx| thread.finish_retry(cx))?;
                             }
                             ThreadEvent::ContextCompaction(compaction) => {
                                 acp_thread.update(cx, |thread, cx| {
@@ -6407,6 +6419,173 @@ mod internal_tests {
             );
             assert!(compaction.summary.source_blocks().is_empty());
             assert!(!thread.is_compacting());
+        });
+    }
+
+    #[gpui::test]
+    async fn test_reasoning_only_recovery_preserves_compaction_and_discards_streamed_thought(
+        cx: &mut TestAppContext,
+    ) {
+        let fake = init_test(cx);
+        let (connection, agent, project, acp_thread) = setup_native_agent_session(cx).await;
+        let session_id = acp_thread.read_with(cx, |thread, _| thread.session_id().clone());
+        let thread = cx.update(|cx| native_thread_for_session(&agent, &session_id, cx));
+        let model = fake.model("fake");
+        cx.update(|cx| {
+            let mut settings = agent_settings::AgentSettings::get_global(cx).clone();
+            settings.auto_compact.threshold =
+                agent_settings::AutoCompactThreshold::TokensUsed(10_000);
+            settings.auto_generate_thread_titles = false;
+            agent_settings::AgentSettings::override_global(settings, cx);
+            thread.update(cx, |thread, cx| thread.set_model(model.clone(), cx));
+        });
+
+        let first = cx.update(|cx| {
+            connection.send_and_wait_for_completion(
+                acp_thread.clone(),
+                vec!["Original task".into()],
+                cx,
+            )
+        });
+        cx.run_until_parked();
+        fake.send_last_event(
+            &model,
+            LanguageModelCompletionEvent::UsageUpdate(language_model::TokenUsage {
+                input_tokens: 30_000,
+                ..Default::default()
+            }),
+        );
+        fake.send_last_text(&model, "Already completed the first step");
+        fake.end_last(&model);
+        first.await.unwrap();
+
+        let second = cx.update(|cx| {
+            connection.send_and_wait_for_completion(
+                acp_thread.clone(),
+                vec!["Finish the task".into()],
+                cx,
+            )
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            fake.pending_completions()
+                .last()
+                .and_then(|request| request.intent),
+            Some(CompletionIntent::ThreadContextSummarization)
+        );
+        fake.send_last_text(&model, "Committed handoff for the first step");
+        fake.end_last(&model);
+        cx.run_until_parked();
+        let initial_request = fake.pending_completions().pop().unwrap();
+        assert_eq!(initial_request.intent, Some(CompletionIntent::UserPrompt));
+        assert!(
+            initial_request
+                .messages
+                .iter()
+                .any(|message| message.string_contents().contains("Committed handoff"))
+        );
+        assert!(!initial_request.messages.iter().any(|message| {
+            message
+                .string_contents()
+                .contains("Already completed the first step")
+        }));
+
+        fake.send_last_event(
+            &model,
+            LanguageModelCompletionEvent::Thinking {
+                text: "Check current state.<tool_call><function=terminal>".into(),
+                signature: None,
+            },
+        );
+        cx.run_until_parked();
+        acp_thread.read_with(cx, |view, cx| {
+            assert!(view.to_markdown(cx).contains("Check current state"))
+        });
+        fake.send_last_event(
+            &model,
+            LanguageModelCompletionEvent::Thinking {
+                text: "<parameter=command>echo test</parameter></function></tool_call>".into(),
+                signature: None,
+            },
+        );
+        fake.send_last_event(
+            &model,
+            LanguageModelCompletionEvent::UsageUpdate(language_model::TokenUsage {
+                input_tokens: 1_000,
+                output_tokens: 11_000,
+                ..Default::default()
+            }),
+        );
+        fake.send_last_event(
+            &model,
+            LanguageModelCompletionEvent::Stop(language_model::StopReason::EndTurn),
+        );
+        fake.end_last(&model);
+        cx.run_until_parked();
+
+        let pending = fake.pending_completions();
+        assert_eq!(pending, [initial_request]);
+        acp_thread.read_with(cx, |view, cx| {
+            assert!(!view.to_markdown(cx).contains("Check current state"));
+            assert!(
+                view.to_markdown(cx)
+                    .contains("Already completed the first step")
+            );
+            let compactions = view
+                .entries()
+                .iter()
+                .filter_map(|entry| match entry {
+                    acp_thread::AgentThreadEntry::ContextCompaction(compaction) => {
+                        Some(compaction.status.clone())
+                    }
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(
+                compactions,
+                [acp_thread::ContextCompactionStatus::Completed]
+            );
+            assert!(
+                !view
+                    .entries()
+                    .iter()
+                    .any(|entry| matches!(entry, acp_thread::AgentThreadEntry::ToolCall(_)))
+            );
+        });
+        fake.send_last_text(&model, "Finished the task");
+        fake.end_last(&model);
+        second.await.unwrap();
+
+        let saved = thread.read_with(cx, |thread, cx| thread.to_db(cx)).await;
+        let restored_id = acp_v2::SessionId::new("reasoning-recovery-after-compaction");
+        let database = cx.update(|cx| ThreadsDatabase::connect(cx)).await.unwrap();
+        database
+            .save_thread(
+                restored_id.clone(),
+                saved,
+                PathList::new(&[Path::new("/a")]),
+            )
+            .await
+            .unwrap();
+        let restored = cx
+            .update(|cx| {
+                connection.load_session(
+                    restored_id,
+                    project,
+                    PathList::new(&[Path::new("/a")]),
+                    None,
+                    cx,
+                )
+            })
+            .await
+            .unwrap();
+        restored.read_with(cx, |view, cx| {
+            let text = view.to_markdown(cx);
+            assert!(!text.contains("Check current state"));
+            assert!(text.contains("Finished the task"));
+            assert!(view.entries().iter().any(|entry| matches!(entry,
+                acp_thread::AgentThreadEntry::ContextCompaction(compaction)
+                    if compaction.status == acp_thread::ContextCompactionStatus::Completed)));
         });
     }
 

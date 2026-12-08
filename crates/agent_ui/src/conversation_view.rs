@@ -360,6 +360,7 @@ impl Conversation {
                     | AcpThreadEvent::EntryUpdated(_)
                     | AcpThreadEvent::EntriesRemoved(_)
                     | AcpThreadEvent::Retry(_)
+                    | AcpThreadEvent::RetryCompleted
                     | AcpThreadEvent::SubagentSpawned(_)
                     | AcpThreadEvent::SubagentAssociationUpdated
                     | AcpThreadEvent::Stopped { .. }
@@ -795,6 +796,7 @@ fn affects_thread_metadata(event: &AcpThreadEvent) -> bool {
         | AcpThreadEvent::SubmissionUpdated(_)
         | AcpThreadEvent::EntriesRemoved(_)
         | AcpThreadEvent::Retry(_)
+        | AcpThreadEvent::RetryCompleted
         | AcpThreadEvent::TokenUsageUpdated(_)
         | AcpThreadEvent::PromptCapabilitiesUpdated
         | AcpThreadEvent::AvailableCommandsUpdated(_)
@@ -2190,6 +2192,15 @@ impl ConversationView {
                 if let Some(active) = self.thread_view(&session_id) {
                     active.update(cx, |active, _cx| {
                         active.thread_retry_status = Some(retry.clone());
+                    });
+                }
+            }
+            AcpThreadEvent::RetryCompleted => {
+                if let Some(active) = self.thread_view(&session_id) {
+                    active.update(cx, |active, cx| {
+                        if active.thread_retry_status.take().is_some() {
+                            cx.notify();
+                        }
                     });
                 }
             }

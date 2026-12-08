@@ -1368,15 +1368,18 @@ async fn test_replayed_tool_call_ids_scoped_across_messages(cx: &mut TestAppCont
 async fn expect_tool_call(
     events: &mut UnboundedReceiver<Result<ThreadEvent>>,
 ) -> acp_v2::ToolCallUpdate {
-    let event = events
-        .next()
-        .await
-        .expect("no tool call authorization event received")
-        .unwrap();
-    match event {
-        ThreadEvent::ToolCallUpdate(acp_thread::ToolCallUpdate::V2(tool_call)) => tool_call,
-        event => {
-            panic!("Unexpected event {event:?}");
+    loop {
+        let event = events
+            .next()
+            .await
+            .expect("no tool call authorization event received")
+            .unwrap();
+        match event {
+            ThreadEvent::GenerationStarted(_) => continue,
+            ThreadEvent::ToolCallUpdate(acp_thread::ToolCallUpdate::V2(tool_call)) => {
+                return tool_call;
+            }
+            event => panic!("Unexpected event {event:?}"),
         }
     }
 }

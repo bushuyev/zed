@@ -26,6 +26,8 @@ The Agent counts pending llama.cpp requests before inference, reserves room for 
 
 The Agent also resumes the current turn after detectable malformed tool calls, generation limits, and temporary provider or stream failures. It keeps completed tool results, applies bounded and cancellable retries, and uses the existing context preflight before continuing. See [Automatic recovery](docs/src/ai/agent-settings.md#automatic-recovery).
 
+The Agent detects recognizable tool-call markup in reasoning-only replies. It discards the failed generation and retries from the committed conversation, preserving successful compaction and any earlier tool results. See [Automatic recovery](docs/src/ai/agent-settings.md#automatic-recovery).
+
 Managed context compaction adapts the handoff length, generation allowance, and history size when a summary fails. It validates the replacement before saving it and can briefly continue after failed proactive compaction when an exact count confirms the request and capped generation fit. See [Preflight and recovery for llama.cpp](docs/src/ai/agent-settings.md#llama-cpp-context-recovery).
 
 Opt-in deterministic context reduction reclaims space from older reasoning and selected built-in tool results before asking the model for a summary. It preserves the full transcript and can continue with a verified generation allowance after semantic compaction fails or reaches its attempt limit. See [Deterministic context reduction](docs/src/ai/agent-settings.md#deterministic-context-reduction) for settings, diagnostics, and a 98,304-token llama.cpp example.

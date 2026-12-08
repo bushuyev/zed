@@ -342,6 +342,7 @@ pub enum MessageIdentity {
     Legacy(Option<acp_v1::MessageId>),
     /// Identifies an upsert target within its message kind, retaining its transcript position.
     Keyed(acp_v2::MessageId),
+    NativeGeneration(acp_v2::MessageId),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -500,6 +501,19 @@ fn can_merge_message_chunks(
     match (existing, incoming) {
         (Some(existing), Some(incoming)) => existing == incoming,
         _ => true,
+    }
+}
+
+fn can_merge_assistant_chunks(existing: &MessageIdentity, incoming: &MessageIdentity) -> bool {
+    match (existing, incoming) {
+        (MessageIdentity::Legacy(existing), MessageIdentity::Legacy(incoming)) => {
+            can_merge_message_chunks(existing.as_ref(), incoming.as_ref())
+        }
+        (
+            MessageIdentity::NativeGeneration(existing),
+            MessageIdentity::NativeGeneration(incoming),
+        ) => existing == incoming,
+        _ => false,
     }
 }
 
@@ -4037,6 +4051,7 @@ pub enum AcpThreadEvent {
     /// The request left `Pending`; this does not imply delivery to its response waiter.
     ElicitationResponded(ElicitationEntryId),
     Retry(RetryStatus),
+    RetryCompleted,
     /// A child session was registered; read it with [`AcpThread::subagent`].
     SubagentSpawned(acp_v2::SessionId),
     Stopped {
@@ -4171,6 +4186,7 @@ impl AcpThread {
                 | AcpThreadEvent::TokenUsageUpdated(_)
                 | AcpThreadEvent::EntryUpdated(_)
                 | AcpThreadEvent::Retry(_)
+                | AcpThreadEvent::RetryCompleted
                 | AcpThreadEvent::SubagentSpawned(_)
                 | AcpThreadEvent::SubagentAssociationUpdated
                 | AcpThreadEvent::Stopped { .. }
@@ -5205,8 +5221,8 @@ impl AcpThread {
                 message_id,
                 ..
             }) => {
-                self.push_assistant_content_block_with_message_id(
-                    message_id,
+                self.push_assistant_content_block_with_identity(
+                    MessageIdentity::Legacy(message_id),
                     content::from_v1(content).map_err(acp_v1::Error::from)?,
                     false,
                     false,
@@ -5218,8 +5234,8 @@ impl AcpThread {
                 message_id,
                 ..
             }) => {
-                self.push_assistant_content_block_with_message_id(
-                    message_id,
+                self.push_assistant_content_block_with_identity(
+                    MessageIdentity::Legacy(message_id),
                     content::from_v1(content).map_err(acp_v1::Error::from)?,
                     true,
                     false,
@@ -5898,12 +5914,72 @@ impl AcpThread {
         indented: bool,
         cx: &mut Context<Self>,
     ) {
-        self.push_assistant_content_block_with_message_id(None, chunk, is_thought, indented, cx)
+        self.push_assistant_content_block_with_identity(
+            MessageIdentity::Legacy(None),
+            chunk,
+            is_thought,
+            indented,
+            cx,
+        )
     }
 
-    fn push_assistant_content_block_with_message_id(
+    pub fn push_native_generation_chunk(
         &mut self,
-        message_id: Option<acp_v1::MessageId>,
+        generation: acp_v2::MessageId,
+        chunk: acp_v2::ContentBlock,
+        is_thought: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.push_assistant_content_block_with_identity(
+            MessageIdentity::NativeGeneration(generation),
+            chunk,
+            is_thought,
+            false,
+            cx,
+        );
+    }
+
+    pub fn discard_native_generation(
+        &mut self,
+        generation: &acp_v2::MessageId,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((entry_index, AgentThreadEntry::AssistantMessage(message))) =
+            self.entries.iter_mut().enumerate().next_back()
+        else {
+            return;
+        };
+        let retained_chunks = message
+            .chunks
+            .iter()
+            .rposition(|chunk| {
+                let (AssistantMessageChunk::Message { identity, .. }
+                | AssistantMessageChunk::Thought { identity, .. }) = chunk;
+                !matches!(identity, MessageIdentity::NativeGeneration(id) if id == generation)
+            })
+            .map_or(0, |index| index + 1);
+        if retained_chunks == message.chunks.len() {
+            return;
+        }
+
+        if self.streaming_text_buffer.as_ref().is_some_and(|buffer| {
+            buffer.target.entry_index == entry_index && buffer.target.chunk_index >= retained_chunks
+        }) {
+            self.streaming_text_buffer.take();
+        }
+        if retained_chunks == 0 {
+            self.entries.pop();
+            cx.emit(AcpThreadEvent::EntriesRemoved(entry_index..entry_index + 1));
+        } else {
+            message.chunks.truncate(retained_chunks);
+            cx.emit(AcpThreadEvent::EntryUpdated(entry_index));
+        }
+        cx.notify();
+    }
+
+    fn push_assistant_content_block_with_identity(
+        &mut self,
+        identity: MessageIdentity,
         chunk: acp_v2::ContentBlock,
         is_thought: bool,
         indented: bool,
@@ -5916,7 +5992,7 @@ impl AcpThread {
         let chunk = match chunk {
             acp_v2::ContentBlock::Text(text) => {
                 if let Some((content, target)) =
-                    self.streaming_content_target(message_id.as_ref(), is_thought, indented)
+                    self.streaming_content_target(&identity, is_thought, indented)
                 {
                     let text_len = text.text.len();
                     let source_index = content.append_deferred_text(text);
@@ -5945,7 +6021,7 @@ impl AcpThread {
             match (chunks.last_mut(), is_thought) {
                 (
                     Some(AssistantMessageChunk::Message {
-                        identity: MessageIdentity::Legacy(existing_id),
+                        identity: existing_identity,
                         block,
                         ..
                     }),
@@ -5953,14 +6029,14 @@ impl AcpThread {
                 )
                 | (
                     Some(AssistantMessageChunk::Thought {
-                        identity: MessageIdentity::Legacy(existing_id),
+                        identity: existing_identity,
                         block,
                         ..
                     }),
                     true,
-                ) if can_merge_message_chunks(existing_id.as_ref(), message_id.as_ref()) => {
-                    if existing_id.is_none() {
-                        *existing_id = message_id;
+                ) if can_merge_assistant_chunks(existing_identity, &identity) => {
+                    if *existing_identity == MessageIdentity::Legacy(None) {
+                        *existing_identity = identity;
                     }
                     block.append(chunk, &language_registry, path_style, cx)
                 }
@@ -5968,13 +6044,13 @@ impl AcpThread {
                     let block = MessageContent::new(chunk, &language_registry, path_style, cx);
                     if is_thought {
                         chunks.push(AssistantMessageChunk::Thought {
-                            identity: MessageIdentity::Legacy(message_id),
+                            identity,
                             meta: None,
                             block,
                         })
                     } else {
                         chunks.push(AssistantMessageChunk::Message {
-                            identity: MessageIdentity::Legacy(message_id),
+                            identity,
                             meta: None,
                             block,
                         })
@@ -5985,13 +6061,13 @@ impl AcpThread {
             let block = MessageContent::new(chunk, &language_registry, path_style, cx);
             let chunk = if is_thought {
                 AssistantMessageChunk::Thought {
-                    identity: MessageIdentity::Legacy(message_id),
+                    identity,
                     meta: None,
                     block,
                 }
             } else {
                 AssistantMessageChunk::Message {
-                    identity: MessageIdentity::Legacy(message_id),
+                    identity,
                     meta: None,
                     block,
                 }
@@ -6010,7 +6086,7 @@ impl AcpThread {
 
     fn streaming_content_target(
         &mut self,
-        message_id: Option<&acp_v1::MessageId>,
+        identity: &MessageIdentity,
         is_thought: bool,
         indented: bool,
     ) -> Option<(&mut MessageContent, StreamingTextTarget)> {
@@ -6026,7 +6102,7 @@ impl AcpThread {
             match (chunk, is_thought) {
                 (
                     AssistantMessageChunk::Message {
-                        identity: MessageIdentity::Legacy(existing_id),
+                        identity: existing_identity,
                         block,
                         ..
                     },
@@ -6034,15 +6110,15 @@ impl AcpThread {
                 )
                 | (
                     AssistantMessageChunk::Thought {
-                        identity: MessageIdentity::Legacy(existing_id),
+                        identity: existing_identity,
                         block,
                         ..
                     },
                     true,
-                ) if can_merge_message_chunks(existing_id.as_ref(), message_id) => {
+                ) if can_merge_assistant_chunks(existing_identity, identity) => {
                     let markdown = block.trailing_text()?.clone();
-                    if existing_id.is_none() {
-                        *existing_id = message_id.cloned();
+                    if *existing_identity == MessageIdentity::Legacy(None) {
+                        *existing_identity = identity.clone();
                     }
                     Some((
                         block,
@@ -6429,6 +6505,10 @@ impl AcpThread {
 
     pub fn update_retry_status(&mut self, status: RetryStatus, cx: &mut Context<Self>) {
         cx.emit(AcpThreadEvent::Retry(status));
+    }
+
+    pub fn finish_retry(&mut self, cx: &mut Context<Self>) {
+        cx.emit(AcpThreadEvent::RetryCompleted);
     }
 
     pub fn update_tool_call(
@@ -8966,7 +9046,7 @@ mod tests {
             thread.push_assistant_content_block("before".into(), false, cx);
             thread.push_assistant_content_block(" buffered".into(), false, cx);
             let (_, target) = thread
-                .streaming_content_target(None, false, false)
+                .streaming_content_target(&MessageIdentity::Legacy(None), false, false)
                 .expect("streaming target");
             assert_eq!(target.markdown.read(cx).source(), "before");
             thread.cancel(cx).detach_and_log_err(cx);
@@ -8992,7 +9072,7 @@ mod tests {
             thread.push_assistant_content_block("fresh".into(), false, cx);
             thread.push_assistant_content_block(" streamed".into(), false, cx);
             let (_, target) = thread
-                .streaming_content_target(None, false, false)
+                .streaming_content_target(&MessageIdentity::Legacy(None), false, false)
                 .expect("new streaming target");
             target.markdown
         });
@@ -10177,13 +10257,13 @@ mod tests {
         let (before, after, image) = thread.update(cx, |thread, cx| {
             thread.push_assistant_content_block(source_blocks[0].clone(), false, cx);
             let before = thread
-                .streaming_content_target(None, false, false)
+                .streaming_content_target(&MessageIdentity::Legacy(None), false, false)
                 .map(|(_, target)| target.markdown)
                 .expect("text should have a streaming target");
             thread.push_assistant_content_block(source_blocks[1].clone(), false, cx);
             assert!(thread.streaming_text_buffer.is_some());
             let (content, _) = thread
-                .streaming_content_target(None, false, false)
+                .streaming_content_target(&MessageIdentity::Legacy(None), false, false)
                 .expect("buffered text should retain its streaming target");
             assert_eq!(content.source_blocks(), &source_blocks[..2]);
             assert_eq!(before.read(cx).source(), "before");
@@ -10193,13 +10273,13 @@ mod tests {
             assert_eq!(before.read(cx).source(), "before image");
             assert!(
                 thread
-                    .streaming_content_target(None, false, false)
+                    .streaming_content_target(&MessageIdentity::Legacy(None), false, false)
                     .is_none()
             );
 
             thread.push_assistant_content_block(source_blocks[3].clone(), false, cx);
             let after = thread
-                .streaming_content_target(None, false, false)
+                .streaming_content_target(&MessageIdentity::Legacy(None), false, false)
                 .map(|(_, target)| target.markdown)
                 .expect("text after an image should have its own streaming target");
             assert_ne!(before.entity_id(), after.entity_id());
@@ -10294,7 +10374,7 @@ mod tests {
                 thread.push_assistant_content_block(content, false, cx);
                 assert!(
                     thread
-                        .streaming_content_target(None, false, false)
+                        .streaming_content_target(&MessageIdentity::Legacy(None), false, false)
                         .is_none()
                 );
                 let Some(AgentThreadEntry::AssistantMessage(message)) = thread.entries().last()
@@ -10313,7 +10393,7 @@ mod tests {
                     .clone();
                 thread.push_assistant_content_block("Following".into(), false, cx);
                 let target = thread
-                    .streaming_content_target(None, false, false)
+                    .streaming_content_target(&MessageIdentity::Legacy(None), false, false)
                     .map(|(_, target)| target.markdown)
                     .expect("new text target");
                 assert_ne!(target, preview_markdown);
@@ -10340,7 +10420,7 @@ mod tests {
             thread.push_user_content_block(None, "Next response".into(), cx);
             thread.push_assistant_content_block(link, false, cx);
             let target = thread
-                .streaming_content_target(None, false, false)
+                .streaming_content_target(&MessageIdentity::Legacy(None), false, false)
                 .map(|(_, target)| target.markdown)
                 .expect("leading link should retain its Markdown entity");
             thread.push_assistant_content_block("## Det".into(), false, cx);
@@ -18081,7 +18161,7 @@ mod tests {
             thread.push_assistant_content_block("visible".into(), false, cx);
             thread.push_assistant_content_block(" buffered".into(), false, cx);
             let (_, target) = thread
-                .streaming_content_target(None, false, false)
+                .streaming_content_target(&MessageIdentity::Legacy(None), false, false)
                 .expect("assistant streaming target");
             thread
                 .append_tool_call_content_chunk(

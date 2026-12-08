@@ -88,6 +88,8 @@ You can compact a Zed Agent thread manually at any time by typing `/compact` in 
 
 The built-in agent can retry interrupted responses and continue the same turn after malformed tool calls or a generation limit. It retains completed tool results and file edits. Incomplete invocations stay in the transcript with their recorded outcome, while the model gets a short instruction to continue using structured calls. A failed build, test, or command remains a tool result the agent can act on. Tool permissions and sandboxing apply to every new invocation.
 
+When a generation ends normally with recognizable tool-call markup in its reasoning and produces neither an answer nor a structured tool call, Zed discards that generation and retries from the committed conversation. The first retry uses the same context and model. A second retry adds a temporary instruction to use the structured tool interface. Successful compaction and previous tool results remain in place. The existing `recover_tool_calls` setting and turn-wide recovery limits apply, with at most two retries for the same failed generation. Outside this recovery sequence, empty replies and reasoning-only replies without recognizable markup are logged at debug level.
+
 Temporary provider failures and interrupted streams use cancellable backoff. Zed honors `Retry-After` when the requested delay fits the configured maximum. If it exceeds that maximum, the agent reports the failure and lets you resume later. Confirmed context exhaustion uses [context compaction](#llama-cpp-context-recovery) with its own limit and shares the turn’s recovery budget. **Retry Generation** can resume a turn that stopped after exhausting its retries.
 
 All options are under `agent.auto_recover`.
