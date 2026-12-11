@@ -3901,6 +3901,7 @@ mod tests {
                 is_error: false,
                 content: vec![],
                 output: None,
+                loaded_tools: Vec::new(),
             },
         )];
         let mut system = user_message("keep instructions");
@@ -3949,6 +3950,7 @@ mod tests {
                 },
             )],
             output: None,
+            loaded_tools: Vec::new(),
         });
         let tool_use = MessageContent::ToolUse(LanguageModelToolUse {
             id: "call".into(),
@@ -5615,6 +5617,7 @@ mod tests {
                     is_error: false,
                     content,
                     output: None,
+                    loaded_tools: Vec::new(),
                 })
             })
             .collect::<Vec<_>>();

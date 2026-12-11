@@ -792,6 +792,7 @@ async fn test_prompt_caching(cx: &mut TestAppContext) {
         is_error: false,
         content: vec!["test".into()],
         output: Some("test".into()),
+        loaded_tools: Vec::new(),
     };
     assert_eq!(
         completion.messages[1..],
@@ -1041,7 +1042,8 @@ async fn test_tool_authorization(cx: &mut TestAppContext) {
                 tool_name: ToolRequiringPermission::NAME.into(),
                 is_error: false,
                 content: vec!["Allowed".into()],
-                output: Some("Allowed".into())
+                output: Some("Allowed".into()),
+                loaded_tools: Vec::new(),
             }),
             language_model::MessageContent::ToolResult(LanguageModelToolResult {
                 reduction_kind: None,
@@ -1049,7 +1051,8 @@ async fn test_tool_authorization(cx: &mut TestAppContext) {
                 tool_name: ToolRequiringPermission::NAME.into(),
                 is_error: true,
                 content: vec!["Permission to run tool denied by user".into()],
-                output: Some("Permission to run tool denied by user".into())
+                output: Some("Permission to run tool denied by user".into()),
+                loaded_tools: Vec::new(),
             }),
             language_model::MessageContent::ToolResult(LanguageModelToolResult {
                 reduction_kind: None,
@@ -1057,7 +1060,8 @@ async fn test_tool_authorization(cx: &mut TestAppContext) {
                 tool_name: ToolRequiringPermission::NAME.into(),
                 is_error: true,
                 content: vec!["Permission denied: user sent a follow-up message instead of approving the tool call.".into()],
-                output: Some("Permission denied: user sent a follow-up message instead of approving the tool call.".into())
+                output: Some("Permission denied: user sent a follow-up message instead of approving the tool call.".into()),
+                loaded_tools: Vec::new(),
             })
         ]
     );
@@ -1098,7 +1102,8 @@ async fn test_tool_authorization(cx: &mut TestAppContext) {
                 tool_name: ToolRequiringPermission::NAME.into(),
                 is_error: false,
                 content: vec!["Allowed".into()],
-                output: Some("Allowed".into())
+                output: Some("Allowed".into()),
+                loaded_tools: Vec::new(),
             }
         )]
     );
@@ -1128,7 +1133,8 @@ async fn test_tool_authorization(cx: &mut TestAppContext) {
                 tool_name: ToolRequiringPermission::NAME.into(),
                 is_error: false,
                 content: vec!["Allowed".into()],
-                output: Some("Allowed".into())
+                output: Some("Allowed".into()),
+                loaded_tools: Vec::new(),
             }
         )]
     );
@@ -1969,6 +1975,7 @@ async fn test_mcp_tools(cx: &mut TestAppContext) {
                 is_error: false,
                 content: vec!["native".into()],
                 output: Some("native".into()),
+                loaded_tools: Vec::new(),
             },),
             MessageContent::ToolResult(LanguageModelToolResult {
                 reduction_kind: None,
@@ -1977,6 +1984,7 @@ async fn test_mcp_tools(cx: &mut TestAppContext) {
                 is_error: false,
                 content: vec!["mcp".into()],
                 output: Some("mcp".into()),
+                loaded_tools: Vec::new(),
             },),
         ]
     );
@@ -3652,8 +3660,8 @@ async fn test_truncate_first_message(cx: &mut TestAppContext) {
         assert_eq!(
             thread.latest_token_usage(),
             Some(acp_thread::TokenUsage {
-                used_tokens: 32_000 + 16_000,
-                max_tokens: 1_000_000,
+                used_tokens: Some(32_000 + 16_000),
+                max_tokens: Some(1_000_000),
                 max_output_tokens: None,
                 input_tokens: 32_000,
                 output_tokens: 16_000,
@@ -3715,8 +3723,8 @@ async fn test_truncate_first_message(cx: &mut TestAppContext) {
         assert_eq!(
             thread.latest_token_usage(),
             Some(acp_thread::TokenUsage {
-                used_tokens: 40_000 + 20_000,
-                max_tokens: 1_000_000,
+                used_tokens: Some(40_000 + 20_000),
+                max_tokens: Some(1_000_000),
                 max_output_tokens: None,
                 input_tokens: 40_000,
                 output_tokens: 20_000,
@@ -3759,8 +3767,8 @@ async fn test_latest_token_usage_counts_cached_input_tokens(cx: &mut TestAppCont
         assert_eq!(
             thread.latest_token_usage(),
             Some(acp_thread::TokenUsage {
-                used_tokens: 250,
-                max_tokens: 1_000_000,
+                used_tokens: Some(250),
+                max_tokens: Some(1_000_000),
                 max_output_tokens: None,
                 input_tokens: 200,
                 output_tokens: 50,
@@ -3837,8 +3845,8 @@ async fn test_prompt_too_large_marks_token_usage_exceeded(cx: &mut TestAppContex
 
     thread.read_with(cx, |thread, _| {
         let usage = thread.latest_token_usage().unwrap();
-        assert_eq!(usage.used_tokens, 1_000_000);
-        assert_eq!(usage.max_tokens, 1_000_000);
+        assert_eq!(usage.used_tokens, Some(1_000_000));
+        assert_eq!(usage.max_tokens, Some(1_000_000));
         assert_eq!(usage.ratio(), acp_thread::TokenUsageRatio::Exceeded);
     });
 }
@@ -3873,7 +3881,7 @@ async fn test_prompt_too_large_uses_reported_token_count(cx: &mut TestAppContext
 
     thread.read_with(cx, |thread, _| {
         let usage = thread.latest_token_usage().unwrap();
-        assert_eq!(usage.used_tokens, 1_500_000);
+        assert_eq!(usage.used_tokens, Some(1_500_000));
         assert_eq!(usage.ratio(), acp_thread::TokenUsageRatio::Exceeded);
     });
 }
@@ -4075,8 +4083,8 @@ async fn test_truncate_second_message(cx: &mut TestAppContext) {
             assert_eq!(
                 thread.latest_token_usage(),
                 Some(acp_thread::TokenUsage {
-                    used_tokens: 32_000 + 16_000,
-                    max_tokens: 1_000_000,
+                    used_tokens: Some(32_000 + 16_000),
+                    max_tokens: Some(1_000_000),
                     max_output_tokens: None,
                     input_tokens: 32_000,
                     output_tokens: 16_000,
@@ -4133,8 +4141,8 @@ async fn test_truncate_second_message(cx: &mut TestAppContext) {
         assert_eq!(
             thread.latest_token_usage(),
             Some(acp_thread::TokenUsage {
-                used_tokens: 40_000 + 20_000,
-                max_tokens: 1_000_000,
+                used_tokens: Some(40_000 + 20_000),
+                max_tokens: Some(1_000_000),
                 max_output_tokens: None,
                 input_tokens: 40_000,
                 output_tokens: 20_000,
@@ -4474,7 +4482,7 @@ async fn test_building_request_with_pending_tools(cx: &mut TestAppContext) {
     // Ensure pending tools are skipped when building a request.
     let request = thread
         .read_with(cx, |thread, cx| {
-            thread.build_completion_request(CompletionIntent::EditFile, cx)
+            thread.build_completion_request(CompletionIntent::ToolResults, cx)
         })
         .unwrap();
     assert_eq!(
@@ -4503,7 +4511,8 @@ async fn test_building_request_with_pending_tools(cx: &mut TestAppContext) {
                     tool_name: echo_tool_use.name,
                     is_error: false,
                     content: vec!["test".into()],
-                    output: Some("test".into())
+                    output: Some("test".into()),
+                    loaded_tools: Vec::new(),
                 })],
                 cache: false,
                 reasoning_details: None,
@@ -4908,7 +4917,8 @@ async fn test_send_retry_finishes_tool_calls_on_error(cx: &mut TestAppContext) {
                         tool_name: tool_use_1.name.clone(),
                         is_error: false,
                         content: vec!["test".into()],
-                        output: Some("test".into())
+                        output: Some("test".into()),
+                        loaded_tools: Vec::new(),
                     }
                 )],
                 cache: true,

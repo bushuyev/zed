@@ -612,8 +612,12 @@ mod tests {
         assert_active_pane_items_len(&workspace, 3, cx);
     }
 
-    pub(super) fn init_test(cx: &mut TestAppContext) -> std::sync::Arc<AppState> {
+    #[ctor::ctor(unsafe)]
+    fn init_logger() {
         zlog::init_test();
+    }
+
+    pub(super) fn init_test(cx: &mut TestAppContext) -> std::sync::Arc<AppState> {
         cx.update(|cx| {
             let state = AppState::test(cx);
             theme_settings::init(theme::LoadThemes::JustBase, cx);

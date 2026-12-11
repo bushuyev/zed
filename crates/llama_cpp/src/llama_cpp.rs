@@ -605,7 +605,7 @@ pub async fn stream_chat_completion(
             })
             .boxed())
     } else {
-        let retry_after = http_client::retry_after(response.headers());
+        let retry_after = language_model_core::util::retry_after(response.headers());
         let mut body = Vec::new();
         // Keep the HTTP status even when a proxy supplies an unreadable error body.
         if response
@@ -751,7 +751,7 @@ pub async fn stream_model_events(
     if !response.status().is_success() {
         return Err(ModelEventStreamHttpError {
             status: response.status(),
-            retry_after: http_client::retry_after(response.headers()),
+            retry_after: language_model_core::util::retry_after(response.headers()),
         }
         .into());
     }

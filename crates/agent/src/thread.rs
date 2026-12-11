@@ -2751,9 +2751,9 @@ impl Thread {
     pub fn latest_token_usage(&self) -> Option<acp_thread::TokenUsage> {
         if let Some((input_tokens, max_tokens)) = self.pending_context_size {
             return Some(acp_thread::TokenUsage {
-                max_tokens,
+                max_tokens: Some(max_tokens),
                 max_output_tokens: self.model().and_then(LanguageModel::max_output_tokens),
-                used_tokens: input_tokens,
+                used_tokens: Some(input_tokens),
                 input_tokens,
                 output_tokens: 0,
             });
@@ -2763,9 +2763,9 @@ impl Thread {
         let input_tokens = total_input_tokens(usage);
 
         Some(acp_thread::TokenUsage {
-            max_tokens: model.max_token_count(),
+            max_tokens: Some(model.max_token_count()),
             max_output_tokens: model.max_output_tokens(),
-            used_tokens: usage.total_tokens(),
+            used_tokens: Some(usage.total_tokens()),
             input_tokens,
             output_tokens: usage.output_tokens,
         })
@@ -5620,6 +5620,7 @@ impl Thread {
                     tool_name: tool_use.name,
                     is_error: true,
                     output: None,
+                    loaded_tools: Vec::new(),
                 },
             )));
         };
@@ -5640,6 +5641,7 @@ impl Thread {
                         tool_name: tool_use.name,
                         is_error: true,
                         output: None,
+                        loaded_tools: Vec::new(),
                     },
                 )));
             }
@@ -5731,6 +5733,7 @@ impl Thread {
                         "workspace has become restricted",
                     ))],
                     output: None,
+                    loaded_tools: Vec::new(),
                 },
             ));
         }
@@ -5803,6 +5806,7 @@ impl Thread {
                     is_error,
                     content: output.llm_output,
                     output: Some(output.raw_output),
+                    loaded_tools: Vec::new(),
                 },
             )
         })
@@ -5832,6 +5836,23 @@ impl Thread {
             owning_message_ix,
             event_stream,
         );
+
+        if self.tool(tool_use.name.as_ref()).is_none() {
+            let content = format!("No tool named {} exists", tool_use.name);
+            return Some(Task::ready((
+                owning_message_ix,
+                LanguageModelToolResult {
+                    reduction_kind: None,
+                    content: vec![LanguageModelToolResultContent::Text(Arc::from(content))],
+                    tool_use_id: tool_use.id,
+                    tool_name: tool_use.name,
+                    is_error: true,
+                    output: None,
+                    loaded_tools: Vec::new(),
+                },
+            )));
+        }
+
         let error_message = format!("Error parsing input JSON: {json_parse_error}");
         if let Some(mut sender) = self
             .running_turn
@@ -5844,6 +5865,7 @@ impl Thread {
         Some(Task::ready((
             owning_message_ix,
             LanguageModelToolResult {
+                loaded_tools: Vec::new(),
                 reduction_kind: None,
                 tool_use_id: tool_use.id,
                 tool_name: tool_use.name,
@@ -6122,6 +6144,7 @@ impl Thread {
                             TOOL_CANCELED_MESSAGE.into(),
                         )],
                         output: None,
+                        loaded_tools: Vec::new(),
                     },
                 );
             }
@@ -9698,6 +9721,7 @@ mod tests {
             reply.tool_results.insert(
                 id.clone(),
                 LanguageModelToolResult {
+                    loaded_tools: Vec::new(),
                     tool_use_id: id,
                     tool_name: name.into(),
                     is_error: false,
@@ -11169,6 +11193,7 @@ mod tests {
                 "tool result",
             ))],
             output: Some(json!("raw tool result")),
+            loaded_tools: Vec::new(),
         };
         let messages = [
             user_text_message(ClientUserMessageId::new(), "old task"),
@@ -11507,7 +11532,10 @@ mod tests {
 
                     assert_eq!(thread.compaction_message_target_ix(cx), expected_target);
                     assert_eq!(thread.input_token_capacity(), Some(90_000));
-                    assert_eq!(thread.latest_token_usage().unwrap().max_tokens, 200_000);
+                    assert_eq!(
+                        thread.latest_token_usage().unwrap().max_tokens,
+                        Some(200_000)
+                    );
                 }
             });
         });
@@ -13362,6 +13390,7 @@ mod tests {
                             LanguageModelToolResultContent::Text("after".into()),
                         ],
                         output: Some(json!("raw output")),
+                        loaded_tools: Vec::new(),
                     },
                 );
                 tool_results.insert(
@@ -13373,6 +13402,7 @@ mod tests {
                         is_error: false,
                         content: vec![LanguageModelToolResultContent::Image(image.clone())],
                         output: Some(json!("raw output")),
+                        loaded_tools: Vec::new(),
                     },
                 );
 

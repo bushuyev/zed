@@ -18,6 +18,7 @@ collections.workspace = true
 futures.workspace = true
 gpui_shared_string.workspace = true
 http.workspace = true
+httpdate.workspace = true
 log.workspace = true
 partial-json-fixer.workspace = true
 schemars = { workspace = true, features = ["derive"] }

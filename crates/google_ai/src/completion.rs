@@ -708,6 +708,7 @@ mod tests {
                         }),
                     ],
                     output: None,
+                    loaded_tools: Vec::new(),
                 })],
                 cache: false,
                 reasoning_details: None,

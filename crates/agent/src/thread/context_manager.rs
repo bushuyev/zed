@@ -567,6 +567,7 @@ mod tests {
         text: String,
     ) -> MessageContent {
         MessageContent::ToolResult(LanguageModelToolResult {
+            loaded_tools: Vec::new(),
             tool_use_id: id.into(),
             tool_name: name.into(),
             is_error: false,
